@@ -562,6 +562,13 @@
     @keyframes float-up { from { transform: translate(-50%, 0) scale(.8); opacity: 1; } to { transform: translate(-50%, -72px) scale(1.15); opacity: 0; } }
     @keyframes item-pop { 0% { transform: translate(-50%, -50%) scale(.5); opacity: 0; } 15% { transform: translate(-50%, -50%) scale(1.2); opacity: 1; } 30% { transform: translate(-50%, -50%) scale(1); opacity: 1; } 100% { transform: translate(-50%, -50%) scale(.9); opacity: 0; } }
     @keyframes flash { 0% { opacity: 0; } 20% { opacity: 1; } 100% { opacity: 0; } }
+    /* Reserve space for the item controls on shorter phone screens. */
+    @media (max-width: 699px) and (max-height: 900px) {
+      .tap-zone { min-height: max(220px, calc(43dvh - 100px)); }
+      .tap-icon { font-size: clamp(48px, 13vw, 68px); }
+      .tap-text { margin-top: 5px; font-size: clamp(20px, 5vw, 28px); }
+      .tap-hint { margin-top: 5px; }
+    }
     @media (min-width: 700px) { .app { padding-top: 32px; } .tap-zone { min-height: 390px; } }
   </style>
 </head>
