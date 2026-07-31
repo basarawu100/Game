@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Battle Royale Race 多人遊戲說明書：活動操作、遊戲規則、即時架構與 Firebase 建置。">
+  <title>Battle Royale Race | 多人遊戲說明書</title>
+  <style>
+    :root { --ink:#f4f1ff; --muted:#b5b6d0; --navy:#080a18; --panel:#121633; --panel-2:#1b1d42; --line:#343764; --cyan:#66e3ff; --yellow:#ffcf66; --pink:#ff6b9f; --lime:#a6f36f; --red:#ff7777; --paper:#f7f7fb; --paper-ink:#20223a; --sans:Inter,"Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif; --mono:"SFMono-Regular",Consolas,monospace; }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; background:#050611; }
+    body { margin:0; color:var(--ink); background:radial-gradient(circle at 10% 0,#27245a 0,#0b0d20 38%,#050611 100%); font:15px/1.6 var(--sans); }
+    a { color:var(--cyan); }
+    .screen-nav { position:sticky; z-index:10; top:0; display:flex; align-items:center; justify-content:space-between; gap:16px; padding:10px max(20px,calc((100% - 1120px)/2)); border-bottom:1px solid rgba(102,227,255,.2); background:rgba(5,6,17,.88); backdrop-filter:blur(14px); }
+    .brand { color:var(--yellow); font:800 11px/1 var(--mono); letter-spacing:.16em; text-decoration:none; }
+    .nav-links { display:flex; gap:14px; flex-wrap:wrap; }
+    .nav-links a { color:var(--muted); font-size:12px; text-decoration:none; }
+    button { border:0; cursor:pointer; font:700 12px var(--sans); }
+    .print-btn { padding:8px 12px; border-radius:8px; color:#111328; background:var(--yellow); }
+    main { width:min(1120px,100%); margin:0 auto; padding:28px 20px 60px; }
+    .page { position:relative; display:flex; flex-direction:column; min-height:740px; margin:0 auto 26px; padding:42px 48px 42px; overflow:hidden; border:1px solid rgba(126,135,210,.28); border-radius:20px; background:linear-gradient(145deg,rgba(27,29,66,.96),rgba(8,10,24,.98)); box-shadow:0 24px 70px rgba(0,0,0,.25); }
+    .page::before { position:absolute; top:0; left:0; width:100%; height:4px; content:""; background:linear-gradient(90deg,var(--cyan),var(--yellow),var(--pink)); }
+    .page-footer { display:flex; justify-content:space-between; gap:16px; margin-top:auto; padding-top:20px; color:#8588aa; font:10px var(--mono); letter-spacing:.08em; }
+    .eyebrow { margin:0 0 10px; color:var(--yellow); font:800 11px var(--mono); letter-spacing:.15em; }
+    h1,h2,h3,p { margin-top:0; }
+    h1 { max-width:760px; margin-bottom:14px; font-size:clamp(42px,6vw,72px); line-height:.98; letter-spacing:-.06em; }
+    h2 { margin-bottom:18px; color:#fff; font-size:31px; line-height:1.12; letter-spacing:-.035em; }
+    h3 { margin-bottom:7px; color:var(--cyan); font-size:15px; }
+    .lede { max-width:770px; color:#d5d5ed; font-size:18px; }
+    .muted { color:var(--muted); }
+    .hero { justify-content:center; min-height:740px; background:radial-gradient(circle at 78% 25%,rgba(255,107,159,.19),transparent 20%),radial-gradient(circle at 18% 75%,rgba(102,227,255,.15),transparent 26%),linear-gradient(145deg,#161944,#080a1d 64%); }
+    .hero h1 span { color:var(--yellow); }
+    .hero-runners { position:absolute; right:34px; bottom:54px; color:rgba(255,255,255,.95); font-size:52px; letter-spacing:-13px; transform:rotate(-9deg); filter:drop-shadow(0 8px 9px rgba(0,0,0,.5)); }
+    .hero-meta { display:flex; gap:9px; flex-wrap:wrap; margin-top:26px; }
+    .tag { display:inline-flex; align-items:center; min-height:28px; padding:4px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); background:rgba(8,10,24,.5); font:11px var(--mono); }
+    .tag strong { margin-right:5px; color:var(--lime); }
+    .toc { display:grid; grid-template-columns:1fr 1fr; gap:9px 30px; margin:10px 0 24px; padding:0; list-style:none; }
+    .toc a { display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid rgba(126,135,210,.22); color:#e7e6fa; text-decoration:none; }
+    .toc b { color:var(--cyan); font:12px var(--mono); }
+    .card-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+    .card { padding:18px; border:1px solid var(--line); border-radius:14px; background:rgba(5,7,24,.42); }
+    .card p { margin:0; color:var(--muted); font-size:13px; }
+    .card .number { display:block; margin-bottom:8px; color:var(--yellow); font:800 25px var(--mono); }
+    .flow { display:grid; grid-template-columns:1fr 34px 1fr 34px 1fr; align-items:stretch; gap:8px; margin:16px 0; }
+    .flow-node { padding:16px; border:1px solid var(--line); border-radius:12px; background:#0c0f27; }
+    .flow-node strong { display:block; margin-bottom:5px; color:var(--yellow); }
+    .flow-node small { color:var(--muted); }
+    .flow-arrow { display:grid; place-items:center; color:var(--cyan); font-size:24px; }
+    .steps { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; counter-reset:step; }
+    .step { position:relative; min-height:160px; padding:18px 14px 14px; border-left:2px solid var(--cyan); background:rgba(6,8,25,.38); }
+    .step::before { display:block; margin-bottom:10px; color:var(--yellow); font:800 22px var(--mono); counter-increment:step; content:"0" counter(step); }
+    .step p { margin:0; color:var(--muted); font-size:13px; }
+    figure { margin:12px 0; }
+    figure img { display:block; width:100%; max-height:330px; object-fit:cover; object-position:top; border:1px solid var(--line); border-radius:12px; background:#050611; }
+    figcaption { margin-top:7px; color:var(--muted); font-size:11px; }
+    .split { display:grid; grid-template-columns:1.08fr .92fr; gap:28px; align-items:start; }
+    .checklist { margin:0; padding:0; list-style:none; }
+    .checklist li { position:relative; margin:0 0 9px; padding:9px 11px 9px 34px; border:1px solid rgba(126,135,210,.28); border-radius:9px; background:rgba(6,8,25,.34); color:#ddddef; font-size:13px; }
+    .checklist li::before { position:absolute; left:11px; color:var(--lime); content:"□"; font-size:18px; line-height:1; }
+    .rule-list { display:grid; grid-template-columns:1fr 1fr; gap:11px; margin:0; padding:0; list-style:none; }
+    .rule-list li { padding:12px 14px; border-left:3px solid var(--yellow); background:rgba(5,7,23,.45); font-size:13px; }
+    .rule-list b { display:block; margin-bottom:3px; color:#fff; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th { color:var(--cyan); font:800 10px var(--mono); letter-spacing:.08em; text-align:left; }
+    th,td { padding:9px 10px; border-bottom:1px solid rgba(126,135,210,.27); vertical-align:top; }
+    td { color:#e5e5f2; }
+    tr:last-child td { border-bottom:0; }
+    .callout { margin:13px 0; padding:12px 15px; border-left:3px solid var(--pink); border-radius:0 10px 10px 0; background:rgba(255,107,159,.1); color:#f5dce7; font-size:13px; }
+    .callout b { color:var(--pink); }
+    .callout.warning { border-left-color:var(--yellow); background:rgba(255,207,102,.1); color:#fff0c9; }
+    .callout.warning b { color:var(--yellow); }
+    .data-map { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; }
+    .data-box { padding:14px; border:1px solid var(--line); border-radius:12px; background:#0b0e23; }
+    .data-box h3 { margin-bottom:8px; }
+    .data-box code { display:block; color:#c9c9de; font:11px/1.55 var(--mono); white-space:pre-line; }
+    .timeline { display:grid; grid-template-columns:120px 1fr; gap:0 16px; margin:10px 0; }
+    .timeline dt { padding:10px 0; color:var(--yellow); font:800 11px var(--mono); }
+    .timeline dd { margin:0; padding:10px 0; border-bottom:1px solid rgba(126,135,210,.25); color:#dfdfee; font-size:13px; }
+    .timeline dd:last-child { border-bottom:0; }
+    .matrix { display:grid; grid-template-columns:150px 1fr 1fr; border:1px solid var(--line); border-radius:12px; overflow:hidden; font-size:12px; }
+    .matrix > div { min-height:56px; padding:11px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); }
+    .matrix > div:nth-child(3n) { border-right:0; }
+    .matrix > div:nth-last-child(-n+3) { border-bottom:0; }
+    .matrix .head { color:var(--cyan); background:#12163a; font:800 10px var(--mono); letter-spacing:.08em; }
+    .pill { display:inline-block; padding:2px 6px; border-radius:6px; color:#101329; background:var(--lime); font:800 10px var(--mono); }
+    .appendix-list { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .appendix-list article { padding:13px; border:1px solid var(--line); border-radius:10px; }
+    .appendix-list p { margin:0; color:var(--muted); font-size:12px; }
+    .appendix-list b { display:block; margin-bottom:4px; color:#fff; }
+    .page-no { color:var(--cyan); }
+    @media (max-width:720px) { .screen-nav { align-items:flex-start; } .nav-links { display:none; } main { padding:0; } .page { min-height:0; margin:0; padding:34px 22px; border-width:0 0 1px; border-radius:0; } .hero { min-height:650px; } .split,.card-grid,.steps,.data-map,.appendix-list { grid-template-columns:1fr; } .toc { grid-template-columns:1fr; } .flow { grid-template-columns:1fr; } .flow-arrow { height:22px; transform:rotate(90deg); } .rule-list { grid-template-columns:1fr; } .matrix { grid-template-columns:110px 1fr 1fr; overflow-x:auto; } h2 { font-size:27px; } figure img { max-height:260px; } }
+    @page { size:A4 landscape; margin:0; }
+    @media print { html,body { width:297mm; background:#fff; -webkit-print-color-adjust:exact; print-color-adjust:exact; } body { color:var(--ink); } .screen-nav { display:none; } main { width:297mm; padding:0; } .page { width:297mm; height:210mm; min-height:210mm; margin:0; padding:15mm 17mm 13mm; overflow:hidden; border:0; border-radius:0; box-shadow:none; break-after:page; page-break-after:always; } .page:last-child { break-after:auto; page-break-after:auto; } .page::before { height:1.5mm; } h1 { font-size:51pt; } h2 { font-size:25pt; } .lede { font-size:13pt; } figure img { max-height:88mm; } .hero { min-height:210mm; } .hero-runners { right:15mm; bottom:18mm; } .card-grid { gap:4mm; } .card { padding:4mm; } .page-footer { padding-top:4mm; } }
+  </style>
+</head>
+<body>
+  <nav class="screen-nav" aria-label="手冊導覽">
+    <a class="brand" href="#cover">BATTLE ROYALE RACE / GUIDE</a>
+    <div class="nav-links"><a href="#host">Host</a><a href="#player">玩家</a><a href="#tech">技術架構</a><a href="#appendix">Firebase 附錄</a></div>
+    <button class="print-btn" type="button" onclick="window.print()">列印 / 另存 PDF</button>
+  </nav>
+  <main>
+    <section class="page hero" id="cover">
+      <p class="eyebrow">INTERNAL EVENT PLAYBOOK / 2026</p>
+      <h1>Battle Royale<br><span>Race</span></h1>
+      <p class="lede">一場讓全場同時衝刺的手機多人競賽。這本手冊帶領玩家、主持人與技術執行人員，從掃碼入場到完成最後一回合。</p>
+      <div class="hero-meta"><span class="tag"><strong>100</strong> RUNNERS</span><span class="tag"><strong>1</strong> HOST / REFEREE</span><span class="tag"><strong>1000M</strong> LIVE TRACK</span><span class="tag"><strong>A4</strong> LANDSCAPE READY</span></div>
+      <div class="hero-runners" aria-hidden="true">🐱🐶🦊🐼🐸🐵🦄🐯🐨</div>
+      <footer class="page-footer"><span>多人遊戲說明書</span><span class="page-no">01 / 14</span></footer>
+    </section>
+
+    <section class="page" id="overview">
+      <p class="eyebrow">START HERE</p><h2>三種角色，一條賽道</h2>
+      <p class="lede">現場流程很簡單：Host 建立房間並投放大螢幕，玩家掃描 QR Code 用手機入場，Host 啟動並裁定每一回合。</p>
+      <div class="card-grid">
+        <article class="card"><span class="number">HOST</span><h3>控場裁判</h3><p>建立四位數房號、設定本回合新得獎者數量、啟動比賽，並在大螢幕上使用全域事件與結算控制。</p></article>
+        <article class="card"><span class="number">RUNNER</span><h3>手機選手</h3><p>選擇名稱和頭像，透過點擊累積推進與能量；能量滿格後可發動 Banana 或 Mud。</p></article>
+        <article class="card"><span class="number">CREW</span><h3>技術／活動執行</h3><p>確認網路、Firebase、投影與瀏覽器；依本手冊的檢查表快速排除現場問題。</p></article>
+      </div>
+      <h3 style="margin-top:26px">目錄</h3>
+      <ol class="toc"><li><a href="#host"><span>活動前與 Host 操作</span><b>03–04</b></a></li><li><a href="#player"><span>玩家入場與競賽操作</span><b>05–06</b></a></li><li><a href="#rules"><span>賽程、道具、得獎規則</span><b>07</b></a></li><li><a href="#tech"><span>即時架構、權限與降載</span><b>09–11</b></a></li><li><a href="#resilience"><span>連線容錯與現場支援</span><b>12–13</b></a></li><li><a href="#appendix"><span>Firebase 建置附錄</span><b>14</b></a></li></ol>
+      <footer class="page-footer"><span>快速總覽</span><span class="page-no">02 / 14</span></footer>
+    </section>
+
+    <section class="page" id="host">
+      <p class="eyebrow">HOST / BEFORE THE RACE</p><h2>開房前，先讓全場看見入口</h2>
+      <div class="split">
+        <div><div class="steps"><article class="step"><h3>開啟 Host</h3><p>於舞台電腦開啟 <code>host.html</code>。保持此分頁開啟，它同時是賽事的裁判連線。</p></article><article class="step"><h3>確認房號</h3><p>Host 會建立隨機四位數房號。確認右上角顯示 <strong>HOST CONNECTED</strong>。</p></article><article class="step"><h3>投放 QR Code</h3><p>把 QR Code 與 Phone URL 顯示於投影或電視，讓玩家以手機掃碼。</p></article><article class="step"><h3>設定獎項</h3><p>調整「New winners this round」。至少兩名玩家加入後，Start Race 才能啟用。</p></article></div>
+        <div class="callout warning"><b>請勿關閉 Host 視窗。</b>Host 集中進行移動、道具、排名與結算模擬；若關閉頁面，賽事會停止推進。</div></div>
+        <figure><img src="host-room-created.png" alt="Host 建立房間後顯示四位數房號與 QR Code 的畫面"><figcaption>Host 大廳：顯示 Join Code、QR Code、加入網址與本回合得獎名額。</figcaption></figure>
+      </div>
+      <footer class="page-footer"><span>Host 賽前準備</span><span class="page-no">03 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">HOST / LIVE CONTROL</p><h2>主持人要做的，是讓比賽維持高張力</h2>
+      <div class="split"><figure><img src="host-race-started.png" alt="兩位玩家正在 Host 賽道畫面競賽，底部有全域控制按鈕"><figcaption>競賽中，Host 畫面包含五條視覺賽道、賽況、TOP 10 與控制列。</figcaption></figure>
+      <div><h3>競賽控制</h3><table><thead><tr><th>控制</th><th>作用</th><th>使用時機</th></tr></thead><tbody><tr><td>⚡ Global Thunder</td><td>所有選手暈眩 1.5 秒。</td><td>領先差距太大時，製造全場屏息的一拍。</td></tr><tr><td>🚀 Global Boost</td><td>所有選手移動倍率 2x，持續 3 秒。</td><td>倒數或最後衝刺時加速氣氛。</td></tr><tr><td>■ Force Finish</td><td>未完成者標記 DNF，立即結算。</td><td>時間有限或需要依流程收尾時。</td></tr><tr><td>🔄 Next Round</td><td>回到大廳、重設本回合狀態，保留名單與得獎歷史。</td><td>上一回合完成並公布結果後。</td></tr></tbody></table>
+      <div class="callout"><b>賽道讀法。</b>前五名與後三名會顯示完整名稱；中段人群以精簡頭像呈現。右側 TOP 10 按目前位置、完成名次與名稱排序。</div></div></div>
+      <footer class="page-footer"><span>Host 控場</span><span class="page-no">04 / 14</span></footer>
+    </section>
+
+    <section class="page" id="player">
+      <p class="eyebrow">RUNNER / JOIN</p><h2>掃碼、選頭像、等候發令</h2>
+      <div class="flow"><div class="flow-node"><strong>01 / SCAN</strong><small>掃描 Host 的 QR Code，網址會帶入四位數房號。</small></div><div class="flow-arrow">→</div><div class="flow-node"><strong>02 / REGISTER</strong><small>輸入 1–20 字元名稱，從固定頭像中選一個，再按 Join。</small></div><div class="flow-arrow">→</div><div class="flow-node"><strong>03 / WAIT</strong><small>大廳會顯示已加入人數。至少兩人，Host 才能開賽。</small></div></div>
+      <div class="split" style="margin-top:16px"><div><h3>入場限制</h3><ul class="checklist"><li>房號必須是四位數，且對應仍存在的房間。</li><li>每個名稱在同一房間不可重複，不分英文大小寫。</li><li>房間最多 100 名註冊玩家。</li><li>比賽進入 RACING、FINISHED 或 COMPLETE 後，新玩家不能加入；請等待下一回合。</li><li>已註冊的玩家重新整理或短暫斷線後，可用同一 Firebase 匿名身分重新連線。</li></ul></div>
+      <div><h3>等待時的正確動作</h3><p class="muted">讓手機保持網路暢通，等待 Host 在大螢幕按下 Start Race。玩家不需另行輸入房號或重新建立帳號。</p><div class="callout warning"><b>名稱建議。</b>使用辨識度高、方便主持人念出的名稱；不建議使用相似拼字，以免現場認錯人。</div></div></div>
+      <footer class="page-footer"><span>玩家入場</span><span class="page-no">05 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">RUNNER / RACE</p><h2>狂點衝刺，滿能量就丟道具</h2>
+      <div class="card-grid"><article class="card"><span class="number">+2</span><h3>TAP TO BOOST</h3><p>每次點擊產生即時 <strong>+2</strong> 回饋，並累積一格能量。點擊可在支援時觸發短震動。</p></article><article class="card"><span class="number">20/20</span><h3>ENERGY FULL</h3><p>每 20 次被 Host 接受的點擊可蓄滿能量。未滿時，兩種道具按鈕維持停用。</p></article><article class="card"><span class="number">ITEM</span><h3>BANANA / MUD</h3><p>使用道具會重設自己的能量。Host 才會決定目標、效果與官方賽況。</p></article></div>
+      <div class="split" style="margin-top:25px"><div><h3>道具效果</h3><table><thead><tr><th>道具</th><th>Host 裁定結果</th></tr></thead><tbody><tr><td>🍌 Banana</td><td>鎖定目前其他未完成選手中的領先者，造成 1.5 秒暈眩；暈眩期間不能移動或點擊。</td></tr><tr><td>🟤 Mud</td><td>隨機挑選最多三名其他未完成選手，移動速度降為 0.5x、持續 2 秒。</td></tr></tbody></table></div><div><h3>受到效果時</h3><ul class="checklist"><li><strong>STUNNED：</strong>手機顯示警示與震動回饋，等待 Host 提供的暈眩時間結束。</li><li><strong>Mud：</strong>手機出現泥濘遮罩；Host 賽道使用約 900ms 的 Canvas 泥濘噴濺，不顯示舊式文字提示。</li><li><strong>OFFLINE：</strong>操作會停用，重新連網後可恢復 presence 與遊戲。</li></ul></div></div>
+      <footer class="page-footer"><span>玩家競賽操作</span><span class="page-no">06 / 14</span></footer>
+    </section>
+
+    <section class="page" id="rules">
+      <p class="eyebrow">RULES / WHAT COUNTS</p><h2>第一個到終點很重要，但每個人都有下一回合</h2>
+      <ul class="rule-list"><li><b>1000M 完成線</b>位置達到 1000 時，Host 將位置限制於終點並寫入完成名次。</li><li><b>180 秒時限</b>回合截止時，尚未完成的玩家會成為 DNF；Host 也可使用 Force Finish 提前結束。</li><li><b>離線暫停</b>離線玩家留在名單與賽道上，但不自動前進；重新連線後才會恢復。</li><li><b>每回合新贏家</b>Host 設定得獎人數。系統依完成順序選取尚未得獎者，避免同一人重複獲獎。</li><li><b>下一回合</b>保留 roster 與得獎歷史，重設位置、能量、道具與競賽狀態；新玩家可在大廳加入。</li><li><b>活動完成</b>所有註冊者都曾得獎後，房間狀態為 COMPLETE；要開始新活動請建立新房間。</li></ul>
+      <div class="callout warning"><b>速度的現行實作。</b><code>BASE_SPEED = 10</code> 是程式的基準常數，但每回合啟動時目前會將每位選手的 <code>speed</code> 設為 <code>4 + Math.random() * 12</code>，即約 4–16 距離單位／秒。手冊以程式行為為準，不宣稱每人固定為 10。</div>
+      <div class="split"><figure><img src="host-round1-finished.png" alt="Host 顯示第一回合結算結果，宣布新得獎者"><figcaption>回合結束：結果覆蓋層顯示本回合新得獎者與完成名次。</figcaption></figure><figure><img src="host-event-complete.png" alt="Host 顯示所有選手都曾得獎的活動完成畫面"><figcaption>活動完成：全部註冊選手都曾獲獎後，房間進入 COMPLETE。</figcaption></figure></div>
+      <footer class="page-footer"><span>賽程與得獎規則</span><span class="page-no">07 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">HOST / FIELD OF PLAY</p><h2>100 人不是 100 條窄跑道</h2>
+      <div class="split"><div><p class="lede">Host Canvas 使用五條寬賽道。選手依固定雜湊分配 lane 與 lane offset，再依 Y 座標進行深度排序，讓大量頭像仍有隊伍衝刺的層次感。</p><ul class="checklist"><li>少於或等於 20 人時，賽道會顯示五條水平輔助線。</li><li>前 5 名與後 3 名顯示完整名稱標籤，讓觀眾看懂領先與落後。</li><li>中間群眾只繪製緊湊頭像，避免 100 個名稱互相遮擋。</li><li>FINISHED、DNF、OFFLINE 與 STUNNED 都保留於賽道，不會把選手隱藏。</li></ul></div><figure><img src="simulation-100-v3.png" alt="Host 在 100 名玩家時顯示密集但有層次的賽道與 TOP 10"><figcaption>100 人壓力情境：賽道以群眾視覺呈現，TOP 10 則維持可讀的精準排名。</figcaption></figure></div>
+      <div class="callout"><b>Mud Splash 畫面說明。</b>新版 Host 在受到 Mud 目標的頭像位置繪製泥土橢圓、九顆飛濺粒子與弧形濺痕，於 900ms 內擴張再淡出。這是視覺效果，不是額外的資料庫事件或文字通知。</div>
+      <footer class="page-footer"><span>舞台賽道與可讀性</span><span class="page-no">08 / 14</span></footer>
+    </section>
+
+    <section class="page" id="tech">
+      <p class="eyebrow">TECH / ARCHITECTURE</p><h2>Static Frontend with Firebase BaaS</h2>
+      <p class="lede">遊戲由兩個靜態 HTML 頁面組成，使用 Firebase 提供匿名登入與即時同步。這不是「完全無後端」架構，而是將即時資料與驗證交由 Firebase BaaS 管理。</p>
+      <div class="flow"><div class="flow-node"><strong>client.html</strong><small>手機控制器<br>匿名登入、註冊、點擊與道具請求、presence。</small></div><div class="flow-arrow">↔</div><div class="flow-node"><strong>Firebase BaaS</strong><small>Authentication + Realtime Database<br>WebSocket，必要時 long-polling fallback。</small></div><div class="flow-arrow">↔</div><div class="flow-node"><strong>host.html</strong><small>舞台畫面與可信裁判<br>集中模擬、Canvas、官方狀態發布。</small></div></div>
+      <div class="data-map"><article class="data-box"><h3>靜態前端</h3><code>host.html
+      <div class="callout warning"><b>網路說明要精確。</b>Firebase SDK 正常情況採 WebSocket，受企業網路、代理或政策影響時可使用內建 long-polling fallback；現場仍應先在實際場地網路測試。</div>
+      <footer class="page-footer"><span>技術架構</span><span class="page-no">09 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">TECH / AUTHORITY & DATA</p><h2>玩家提出請求，Host 寫下官方結果</h2>
+      <div class="matrix"><div class="head">資料區域</div><div class="head">玩家 client.html</div><div class="head">Host host.html</div><div><code>players/{uid}/profile</code></div><div><span class="pill">自己的資料</span> 大廳註冊時可寫。</div><div>可讀取並顯示 roster。</div><div><code>players/{uid}/connection</code></div><div><span class="pill">自己的資料</span> presence 與 heartbeat 可寫。</div><div>可讀取，依 lastSeen 判斷離線。</div><div><code>players/{uid}/race</code><br><code>energy</code></div><div>不可寫。</div><div><span class="pill">Host only</span> 模擬後寫入。</div><div><code>requests/{requestId}</code></div><div><span class="pill">自己的請求</span> 僅 RACING 時建立 TAP、BANANA、MUD。</div><div>消費、裁定後移除請求。</div><div>status / winners / effects</div><div>不可寫。</div><div><span class="pill">Host only</span> 啟動、控場、結算。</div></div>
+      <div class="split" style="margin-top:20px"><div><h3>規則保護的目的</h3><p class="muted">Realtime Database Rules 以 Authentication UID 限制資料範圍，避免玩家不小心覆寫他人的位置、名次或得獎資料。</p></div><div><h3>信任模型的界線</h3><p class="muted">Host 是活動中的可信裁判。這是為內部娛樂活動提供的狀態一致性設計，不是面向對抗性玩家的強防作弊系統。</p></div></div>
+      <footer class="page-footer"><span>權威與資料權限</span><span class="page-no">10 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">TECH / LOAD SHEDDING</p><h2>將高頻點擊壓成可管理的即時流量</h2>
+      <div class="timeline"><dt>玩家點擊</dt><dd>每次 TAP 先在手機本地累積 <code>localTapBuffer</code>，立即呈現 +2、能量與震動回饋，無須等待網路。</dd><dt>每 200ms</dt><dd>client 將累積點擊合併為一筆 <code>TAP</code> request；單筆 delta 上限 50。成功寫入後才從 buffer 扣除。</dd><dt>Host 消費</dt><dd>Host 收到 requests 後驗證賽事與選手狀態，集中處理位置、能量、Banana、Mud，並刪除已處理請求。</dd><dt>約每 100ms</dt><dd>Host 批次發布所有官方 <code>race</code> 與 <code>energy</code> 狀態，對應約每秒 10 次，而不是每次點擊都同步完整賽況。</dd><dt>本地繪製</dt><dd>Host 可用 Canvas 高頻繪製；移動則以實際經過時間計算並將單次 delta 限制為 0.25 秒，避免卡頓造成跳躍。</dd></div>
+      <div class="callout"><b>為何由 Host 集中模擬？</b>100 位玩家直接更新位置會製造大量衝突與寫入。集中裁定把玩家資料庫寫入縮減為「操作請求」，再由單一 Host 發布可被所有端一致讀取的官方狀態。</div>
+      <table><thead><tr><th>機制</th><th>降低的成本</th><th>保留的體驗</th></tr></thead><tbody><tr><td>200ms tap batching</td><td>玩家連續點擊不會產生同等數量的 RTDB 請求。</td><td>本地 +2 回饋仍立即顯示。</td></tr><tr><td>100ms Host publish</td><td>統一官方狀態傳播節奏。</td><td>約 10Hz 的賽況對派對賽事足夠流暢。</td></tr><tr><td>Canvas local render</td><td>不需為每個畫格寫入資料庫。</td><td>舞台畫面可有高頻視覺動態。</td></tr></tbody></table>
+      <footer class="page-footer"><span>多人 API 降載策略</span><span class="page-no">11 / 14</span></footer>
+    </section>
+
+    <section class="page" id="resilience">
+      <p class="eyebrow">TECH / RESILIENCE</p><h2>連得回來，才撐得過現場網路波動</h2>
+      <div class="flow"><div class="flow-node"><strong>.info/connected</strong><small>client 監聽 Firebase 連線狀態，控制 CONNECTED / OFFLINE 顯示與操作停用。</small></div><div class="flow-arrow">→</div><div class="flow-node"><strong>onDisconnect()</strong><small>伺服端在連線斷開時寫入 <code>OFFLINE</code> 與 server timestamp。</small></div><div class="flow-arrow">→</div><div class="flow-node"><strong>Host 判讀</strong><small>3 秒 heartbeat；超過 10 秒未更新顯示為離線，離線者移動倍率為 0。</small></div></div>
+      <div class="split" style="margin-top:20px"><div><h3>玩家斷線後</h3><ul class="checklist"><li>玩家不會從 roster 自動移除，也不會丟失既有賽事記錄。</li><li>Client 顯示 offline banner 並關閉點擊與道具操作。</li><li>回到網路後，以相同匿名 UID 的既有 profile 重新加入，presence 恢復 ONLINE。</li><li>若在 180 秒截止前仍未完成，則在結算時成為 DNF。</li></ul></div><div><h3>Host 與活動人員</h3><ul class="checklist"><li>將 Host 設為不休眠，並關閉自動重新載入與會中通知。</li><li>網路短暫不穩時先觀察 Host 連線標記；不要急著重新建房。</li><li>需要結束活動時才使用 Force Finish，避免誤把未完成者標為 DNF。</li><li>準備有線或受信任 Wi-Fi 備援，並在活動前實測 Firebase 可達性。</li></ul></div></div>
+      <footer class="page-footer"><span>連線與容錯</span><span class="page-no">12 / 14</span></footer>
+    </section>
+
+    <section class="page">
+      <p class="eyebrow">FIELD GUIDE / CHECKLIST</p><h2>開場前 5 分鐘，照這張表做</h2>
+      <div class="split"><div><h3>活動前</h3><ul class="checklist"><li>Host 電腦已連上活動網路，瀏覽器縮放與投影解析度已確認。</li><li>開啟 <code>host.html</code>，確認 <strong>HOST CONNECTED</strong> 與 QR Code 正常出現。</li><li>用兩支手機完成掃碼、加入、名稱重複阻擋與 Start Race 測試。</li><li>確認 WebSocket / long-polling fallback 在場地網路可使用；不假設所有防火牆都允許。</li><li>檢查畫面中的四位數房號與 QR Code 是否能被後排掃描。</li></ul><h3 style="margin-top:20px">快速排錯</h3><table><tbody><tr><td>玩家不能加入</td><td>檢查 room code、LOBBY 狀態、100 人上限、名稱重複及網路。</td></tr><tr><td>Start Race 無法按</td><td>確認至少兩名玩家完成註冊。</td></tr><tr><td>玩家不能點擊</td><td>確認為 RACING、Firebase CONNECTED、presence ONLINE，且未 STUNNED / FINISHED / DNF。</td></tr><tr><td>賽況不前進</td><td>確認 Host 分頁仍開啟且狀態為 RACING；Host 是唯一模擬裁判。</td></tr></tbody></table></div>
+      <div><figure><img src="host-2-players.png" alt="兩位玩家加入後，Start Race 按鈕已啟用的 Host 大廳"><figcaption>兩名玩家完成入場後，Start Race 會啟用。</figcaption></figure><figure><img src="simulation-100-players-v2.png" alt="100 名玩家競賽中的 Host 畫面與排行榜"><figcaption>大量玩家時，使用舞台螢幕檢查 TOP 10 與賽道可讀性。</figcaption></figure></div></div>
+      <footer class="page-footer"><span>現場檢查與疑難排解</span><span class="page-no">13 / 14</span></footer>
+    </section>
+
+    <section class="page" id="appendix">
+      <p class="eyebrow">APPENDIX / FIREBASE SETUP</p><h2>Firebase 建置步驟</h2>
+      <p class="lede">以下操作由技術人員在活動前完成。Firebase Web Config 不是密碼，但資料庫 Rules 仍是必要的權限邊界。</p>
+      <div class="appendix-list"><article><b>1. 建立 Firebase 專案與 Web App</b><p>在 Firebase Console 建立專案與 Web App，取得 Web Config 欄位：apiKey、authDomain、databaseURL、projectId、storageBucket、messagingSenderId、appId。</p></article><article><b>2. 啟用 Anonymous Authentication</b><p>Authentication 的 Sign-in method 中啟用 Anonymous。Host 與每位玩家都依此取得 Firebase UID。</p></article><article><b>3. 建立 Realtime Database</b><p>建立 Realtime Database，選擇符合活動地點與組織政策的區域，並確認瀏覽器可連線至其 databaseURL。</p></article><article><b>4. 部署資料庫 Rules</b><p>將 <code>firebase-database.rules.json</code> 的內容部署到 Realtime Database Rules。不要以公開讀寫規則取代它。</p></article><article><b>5. 替換兩個頁面的 Config</b><p>在 <code>host.html</code> 與 <code>client.html</code> 將 <code>firebaseConfig</code> 的 REPLACE_WITH 值替換為同一個 Web App Config。</p></article><article><b>6. 以部署網址測試</b><p>把兩個 HTML 部署至靜態網站。Host 會從目前頁面 URL 產生 client join URL；不要硬編碼 localhost。</p></article></div>
+      <div class="callout warning"><b>部署驗收。</b>確認 Host 可建房、Client 可匿名登入與加入、Rules 阻擋玩家直接寫入 race / winners，並完整測試 200ms 批次、道具、斷線、重連與結算。</div>
+      <footer class="page-footer"><span>Firebase 建置附錄</span><span class="page-no">14 / 14</span></footer>
+    </section>
+  </main>
+</body>
+</html>

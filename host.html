@@ -1,0 +1,1162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Battle Royale Race | Host</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.5.1/dist/confetti.browser.min.js"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+    import {
+      getDatabase,
+      ref,
+      get,
+      set,
+      update,
+      remove,
+      onValue,
+      onChildAdded,
+      serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    // Replace every value below with the Firebase web app config.
+    const firebaseConfig = {
+      apiKey: "AIzaSyCpZ6yfzflFZeJumFUrJcQVfaX5SVD9C9M",
+      authDomain: "battle-royale-race-486e6.firebaseapp.com",
+      databaseURL: "https://battle-royale-race-486e6-default-rtdb.asia-southeast1.firebasedatabase.app",
+      projectId: "battle-royale-race-486e6",
+      storageBucket: "battle-royale-race-486e6.firebasestorage.app",
+      messagingSenderId: "835188534406",
+      appId: "1:835188534406:web:3c663c88523ca52c77f507"
+    };
+
+    const TRACK_LENGTH = 1000;
+    const BASE_SPEED = 10;
+    const TAP_DISTANCE = 2;
+    const MAX_PLAYERS = 100;
+    const ROUND_LIMIT_MS = 180000;
+    const PRESENCE_STALE_MS = 10000;
+    const STUN_MS = 1500;
+    const MUD_MS = 2000;
+    const MUD_SPLASH_MS = 900;
+    const PUBLISH_MS = 100;
+    const AVATARS = ["🐱", "🐶", "🦊", "🐼", "🐸", "🐵", "🦄", "🐯", "🐨", "🐙", "🦁", "🐰"];
+
+    const $ = (id) => document.getElementById(id);
+    const ui = {
+      setup: $("setup-error"),
+      app: $("app"),
+      status: $("connection-status"),
+      lobby: $("lobby-view"),
+      race: $("race-view"),
+      roomCode: $("room-code"),
+      joinUrl: $("join-url"),
+      playerCount: $("player-count"),
+      playerGrid: $("player-grid"),
+      winnerCount: $("winner-count"),
+      start: $("start-race"),
+      canvas: $("race-canvas"),
+      leaderboard: $("leaderboard"),
+      raceStatus: $("race-status"),
+      toolbar: $("toolbar"),
+      thunder: $("global-thunder"),
+      boost: $("global-boost"),
+      forceFinish: $("force-finish"),
+      nextRound: $("next-round"),
+      overlay: $("result-overlay"),
+      overlayKicker: $("result-kicker"),
+      overlayTitle: $("result-title"),
+      winners: $("result-winners"),
+      resultClose: $("result-close"),
+      copy: $("copy-url"),
+      joinUrlHint: $("join-url-hint"),
+      setupHint: $("setup-hint")
+    };
+
+    let db;
+    let auth;
+    let hostUid;
+    let roomCode;
+    let roomRef;
+    let playersRef;
+    let requestsRef;
+    let roomData = null;
+    let remotePlayers = {};
+    let runtime = new Map();
+    let simulationRunning = false;
+    let lastTick = 0;
+    let lastPublish = 0;
+    let simulationTimer;
+    let finishCounter = 0;
+    let dismissedResultKey = null;
+    const handledRequests = new Set();
+    let mudEffects = [];
+
+    const fail = (message, detail = "") => {
+      ui.setup.classList.remove("hidden");
+      ui.setup.textContent = message;
+      if (detail) ui.setupHint.textContent = detail;
+      ui.app.classList.add("hidden");
+    };
+
+    const now = () => Date.now();
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+    const roomPath = (suffix = "") => `rooms/${roomCode}${suffix ? `/${suffix}` : ""}`;
+    const isPlaceholder = Object.values(firebaseConfig).some((value) => String(value).includes("REPLACE_WITH"));
+
+    function randomRoomCode() {
+      return String(Math.floor(1000 + Math.random() * 9000));
+    }
+
+    function hashString(value) {
+      let hash = 2166136261;
+      for (let i = 0; i < value.length; i += 1) {
+        hash ^= value.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return Math.abs(hash >>> 0);
+    }
+
+    function defaultRace(player = {}) {
+      const race = player.race || {};
+      return {
+        position: Number(race.position) || 0,
+        raceState: race.raceState || "READY",
+        finishRank: race.finishRank ?? null,
+        finishAt: race.finishAt ?? null,
+        stunnedUntil: Number(race.stunnedUntil) || 0,
+        slowedUntil: Number(race.slowedUntil) || 0
+      };
+    }
+
+    function toRuntime(uid, player = {}) {
+      const race = defaultRace(player);
+      const lastSeen = Number(player.connection?.lastSeen) || 0;
+      const reportedState = player.connection?.state || "OFFLINE";
+      return {
+        uid,
+        name: player.profile?.name || "Unnamed",
+        avatar: player.profile?.avatar || AVATARS[hashString(uid) % AVATARS.length],
+        connectionState: reportedState === "ONLINE" && lastSeen && now() - lastSeen > PRESENCE_STALE_MS ? "OFFLINE" : reportedState,
+        lastSeen,
+        position: race.position,
+        raceState: race.raceState,
+        finishRank: race.finishRank,
+        finishAt: race.finishAt,
+        stunnedUntil: race.stunnedUntil,
+        slowedUntil: race.slowedUntil,
+        energy: clamp(Number(player.energy) || 0, 0, 20),
+        pendingTaps: 0,
+        speed: 10,
+        lane: hashString(uid) % 5,
+        laneOffset: ((hashString(`${uid}:offset`) % 100) / 100) - 0.5
+      };
+    }
+
+    function setStatus(text, type = "neutral") {
+      ui.status.textContent = text;
+      ui.status.dataset.type = type;
+    }
+
+    function playerEntries() {
+      return [...runtime.values()];
+    }
+
+    function rankedPlayers() {
+      return playerEntries().sort((a, b) => {
+        if (b.position !== a.position) return b.position - a.position;
+        if (a.finishRank != null && b.finishRank != null) return a.finishRank - b.finishRank;
+        if (a.finishRank != null) return -1;
+        if (b.finishRank != null) return 1;
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    function updateRosterFromFirebase() {
+      const entries = Object.entries(remotePlayers).filter(([, player]) => player.profile?.name);
+      if (!simulationRunning) {
+        runtime = new Map(entries.map(([id, player]) => [id, toRuntime(id, player)]));
+      } else {
+        for (const [id, player] of entries) {
+          const current = runtime.get(id);
+          if (!current) {
+            runtime.set(id, toRuntime(id, player));
+            continue;
+          }
+          current.name = player.profile?.name || current.name;
+          current.avatar = player.profile?.avatar || current.avatar;
+          current.lastSeen = Number(player.connection?.lastSeen) || current.lastSeen;
+          const reportedState = player.connection?.state || "OFFLINE";
+          current.connectionState = reportedState === "ONLINE" && current.lastSeen && now() - current.lastSeen > PRESENCE_STALE_MS ? "OFFLINE" : reportedState;
+        }
+        for (const id of runtime.keys()) {
+          if (!remotePlayers[id]) runtime.delete(id);
+        }
+      }
+      distributePlayersVertically();
+      renderLobbyRoster();
+      renderLeaderboard();
+      drawScene();
+      maybeBootExistingRace();
+    }
+
+    function renderLobbyRoster() {
+      const entries = Object.values(remotePlayers).filter((player) => player.profile?.name).sort((a, b) => (a.profile?.name || "").localeCompare(b.profile?.name || ""));
+      ui.playerCount.textContent = `${entries.length} / ${MAX_PLAYERS}`;
+      ui.playerGrid.replaceChildren();
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-roster";
+        empty.textContent = "Waiting for runners to join...";
+        ui.playerGrid.append(empty);
+      }
+      entries.forEach((player) => {
+        const card = document.createElement("div");
+        card.className = "player-card";
+        const avatar = document.createElement("span");
+        avatar.className = "player-card-avatar";
+        avatar.textContent = player.profile?.avatar || "🏃";
+        const info = document.createElement("div");
+        const name = document.createElement("strong");
+        name.textContent = player.profile?.name || "Unnamed";
+        const presence = document.createElement("small");
+        const online = player.connection?.state === "ONLINE";
+        presence.textContent = online ? "ONLINE" : "OFFLINE";
+        presence.className = online ? "online" : "offline";
+        info.append(name, presence);
+        card.append(avatar, info);
+        ui.playerGrid.append(card);
+      });
+      const canStart = entries.length >= 2 && roomData?.status === "LOBBY";
+      ui.start.disabled = !canStart;
+      ui.winnerCount.max = String(Math.max(1, entries.length));
+    }
+
+    function getDisplayRankMap() {
+      const ranked = rankedPlayers();
+      return new Map(ranked.map((player, index) => [player.uid, index + 1]));
+    }
+
+    function renderLeaderboard() {
+      const ranked = rankedPlayers().slice(0, 10);
+      ui.leaderboard.replaceChildren();
+      ranked.forEach((player, index) => {
+        const row = document.createElement("div");
+        row.className = `leader-row ${index < 3 ? "podium" : ""}`;
+        const rank = document.createElement("span");
+        rank.className = "leader-rank";
+        rank.textContent = `#${index + 1}`;
+        const avatar = document.createElement("span");
+        avatar.className = "leader-avatar";
+        avatar.textContent = player.avatar;
+        const name = document.createElement("span");
+        name.className = "leader-name";
+        name.textContent = player.name;
+        const state = document.createElement("span");
+        state.className = "leader-state";
+        state.textContent = player.connectionState === "OFFLINE" ? "OFFLINE" : player.raceState === "DNF" ? "DNF" : player.raceState === "SLOWED" ? "🐌 SLOWED" : `${Math.round(player.position)}m`;
+        row.append(rank, avatar, name, state);
+        ui.leaderboard.append(row);
+      });
+    }
+
+    function distributePlayersVertically() {
+      const sorted = [...runtime.values()].sort((a, b) => (b.position || 0) - (a.position || 0));
+      const count = sorted.length;
+      if (count <= 1) {
+        sorted.forEach((p) => { p.laneOffset = 0; });
+        return;
+      }
+      sorted.forEach((p, i) => {
+        p.laneOffset = (i / (count - 1)) * 2 - 1;
+        p.lane = 0;
+      });
+    }
+
+    function avatarFontSize() {
+      const count = runtime.size;
+      if (count <= 20) return 27;
+      if (count <= 50) return 22;
+      return 16;
+    }
+
+    function laneY(player, height) {
+      const top = 70;
+      const bottom = height - 70;
+      return top + ((player.laneOffset + 1) / 2) * (bottom - top);
+    }
+
+    function drawRoundedRect(ctx, x, y, width, height, radius) {
+      const r = Math.min(radius, width / 2, height / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + width, y, x + width, y + height, r);
+      ctx.arcTo(x + width, y + height, x, y + height, r);
+      ctx.arcTo(x, y + height, x, y, r);
+      ctx.arcTo(x, y, x + width, y, r);
+      ctx.closePath();
+    }
+
+    function colorFor(player) {
+      const colors = ["#ffcc66", "#66e3ff", "#ff6b9f", "#a6f36f", "#c49aff", "#ff9366"];
+      return colors[hashString(player.uid) % colors.length];
+    }
+
+    function drawMudSplash(ctx, x, y, effect, timestamp) {
+      const elapsed = timestamp - effect.startedAt;
+      const progress = clamp(elapsed / MUD_SPLASH_MS, 0, 1);
+      const expansion = 1 - Math.pow(1 - progress, 2);
+      const fade = progress < 0.58 ? 1 : 1 - ((progress - 0.58) / 0.42);
+      const dropletColors = ["#8b5a2b", "#ad6b35", "#6f421f"];
+
+      ctx.save();
+      ctx.globalAlpha *= clamp(fade, 0, 1);
+      ctx.translate(x, y);
+
+      ctx.fillStyle = "rgba(139, 90, 43, 0.82)";
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 15 + expansion * 8, 6 + expansion * 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let index = 0; index < 9; index += 1) {
+        const seed = hashString(`${effect.seed}:${index}`);
+        const angle = ((seed % 360) * Math.PI) / 180;
+        const distance = (12 + (seed % 14)) * expansion;
+        const radius = 2 + (seed % 4);
+        const dropletX = Math.cos(angle) * distance;
+        const dropletY = Math.sin(angle) * distance * 0.72 - expansion * 4;
+        ctx.fillStyle = dropletColors[index % dropletColors.length];
+        ctx.beginPath();
+        ctx.arc(dropletX, dropletY, radius * (1 - progress * 0.24), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = "rgba(189, 126, 67, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 2, 18 + expansion * 13, Math.PI * 1.12, Math.PI * 1.88);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawScene() {
+      const canvas = ui.canvas;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dpr = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const width = rect.width;
+      const height = rect.height;
+      ctx.clearRect(0, 0, width, height);
+      const gradient = ctx.createLinearGradient(0, 0, width, height);
+      gradient.addColorStop(0, "#11152c");
+      gradient.addColorStop(1, "#080a18");
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, width, height);
+
+      const startX = 54;
+      const finishX = width - 58;
+      const laneTop = 70;
+      const laneBottom = height - 70;
+      ctx.strokeStyle = "rgba(132, 151, 210, 0.18)";
+      ctx.lineWidth = 1;
+      if (runtime.size <= 20) {
+        for (let i = 0; i < 5; i += 1) {
+          const y = laneTop + i * ((laneBottom - laneTop) / 4);
+          ctx.beginPath();
+          ctx.moveTo(startX, y);
+          ctx.lineTo(finishX, y);
+          ctx.stroke();
+        }
+      }
+      ctx.strokeStyle = "#ffcf66";
+      ctx.setLineDash([8, 8]);
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(finishX, 26);
+      ctx.lineTo(finishX, height - 26);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#ffcf66";
+      ctx.font = "700 11px ui-monospace, monospace";
+      ctx.fillText("START", startX - 20, 30);
+      ctx.fillText("FINISH", finishX - 20, 30);
+
+      const timestamp = now();
+      const ranked = rankedPlayers();
+      const rankMap = getDisplayRankMap();
+      const highlighted = new Set(ranked.slice(0, 5).map((p) => p.uid));
+      ranked.slice(-3).forEach((p) => highlighted.add(p.uid));
+      mudEffects = mudEffects.filter((effect) => timestamp - effect.startedAt < MUD_SPLASH_MS);
+      const mudEffectByTarget = new Map(mudEffects.map((effect) => [effect.targetUid, effect]));
+      const sortedByDepth = [...runtime.values()].sort((a, b) => laneY(a, height) - laneY(b, height));
+      sortedByDepth.forEach((player) => {
+        const x = startX + (clamp(player.position, 0, TRACK_LENGTH) / TRACK_LENGTH) * (finishX - startX);
+        const y = laneY(player, height);
+        const color = colorFor(player);
+        ctx.save();
+        ctx.globalAlpha = player.connectionState === "OFFLINE" ? 0.42 : 1;
+        const mudEffect = mudEffectByTarget.get(player.uid);
+        if (mudEffect) drawMudSplash(ctx, x, y, mudEffect, timestamp);
+        if (player.raceState === "STUNNED") {
+          ctx.translate(x, y);
+          ctx.rotate((now() / 140) % (Math.PI * 2));
+          const afs = avatarFontSize() + "px sans-serif";
+          ctx.font = afs;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("😵", 0, 0);
+          ctx.restore();
+          ctx.save();
+          ctx.fillStyle = "#ff6b6b";
+          ctx.font = "700 10px ui-monospace, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText("STUNNED", x, y - 25);
+          ctx.restore();
+          return;
+        }
+        if (player.raceState === "SLOWED") {
+          ctx.fillStyle = "#66e3ff";
+          ctx.font = "700 10px ui-monospace, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText("🐌 SLOWED", x, y - 25);
+        }
+        ctx.font = avatarFontSize() + "px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.shadowColor = color;
+        ctx.shadowBlur = player.raceState === "FINISHED" ? 16 : 8;
+        ctx.fillText(player.avatar, x, y);
+        ctx.shadowBlur = 0;
+        if (highlighted.has(player.uid)) {
+          const label = `${rankMap.get(player.uid) || "-"}. ${player.name}`;
+          ctx.font = "700 11px ui-monospace, monospace";
+          const textWidth = ctx.measureText(label).width;
+          ctx.fillStyle = "rgba(7, 10, 25, 0.9)";
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          drawRoundedRect(ctx, x - textWidth / 2 - 7, y - 43, textWidth + 14, 18, 6);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.fillText(label, x, y - 34);
+        }
+        if (player.connectionState === "OFFLINE") {
+          ctx.fillStyle = "#9ba5c4";
+          ctx.font = "700 9px ui-monospace, monospace";
+          ctx.fillText("OFFLINE", x, y + 26);
+        } else if (player.raceState === "DNF") {
+          ctx.fillStyle = "#ff8b8b";
+          ctx.font = "700 9px ui-monospace, monospace";
+          ctx.fillText("DNF", x, y + 26);
+        }
+        ctx.restore();
+      });
+      ui.raceStatus.textContent = roomData?.status === "RACING"
+        ? `${runtime.size} RUNNERS  /  ${Math.max(0, Math.ceil(((roomData.deadlineAt || now()) - now()) / 1000))}S LEFT`
+        : roomData?.status || "LOBBY";
+    }
+
+    function renderResultOverlay() {
+      if (!roomData || !["FINISHED", "COMPLETE"].includes(roomData.status)) {
+        dismissedResultKey = null;
+        ui.overlay.classList.add("hidden");
+        return;
+      }
+      const resultKey = `${roomData.status}:${roomData.round}`;
+      if (dismissedResultKey === resultKey) return;
+      ui.overlayKicker.textContent = roomData.status === "COMPLETE" ? "EVENT COMPLETE" : `ROUND ${roomData.round} RESULTS`;
+      ui.overlayTitle.textContent = roomData.status === "COMPLETE" ? "Every runner has won" : "New winners crowned";
+      ui.winners.replaceChildren();
+      const winners = Object.entries(roomData.winners || {});
+      if (!winners.length) {
+        const empty = document.createElement("p");
+        empty.className = "result-empty";
+        empty.textContent = "No eligible new winners remained this round.";
+        ui.winners.append(empty);
+      } else {
+        winners.sort((a, b) => (a[1].finishRank || 999) - (b[1].finishRank || 999)).forEach(([id, result]) => {
+          const player = remotePlayers[id] || {};
+          const item = document.createElement("div");
+          item.className = "winner-item";
+          const avatar = document.createElement("span");
+          avatar.textContent = player.profile?.avatar || "🏆";
+          const name = document.createElement("strong");
+          name.textContent = player.profile?.name || result.name || "Runner";
+          const rank = document.createElement("small");
+          rank.textContent = `Finished #${result.finishRank || "-"}`;
+          item.append(avatar, name, rank);
+          ui.winners.append(item);
+        });
+      }
+      ui.overlay.classList.remove("hidden");
+    }
+
+    function closeOverlay() {
+      ui.overlay.classList.add("hidden");
+      if (roomData && ["FINISHED", "COMPLETE"].includes(roomData.status)) {
+        dismissedResultKey = `${roomData.status}:${roomData.round}`;
+      }
+    }
+
+    function setRaceView(isRace) {
+      ui.lobby.classList.toggle("hidden", isRace);
+      ui.race.classList.toggle("hidden", !isRace);
+      ui.toolbar.classList.toggle("hidden", !isRace);
+      if (isRace) requestAnimationFrame(drawScene);
+    }
+
+    async function createRoom() {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const candidate = randomRoomCode();
+        const candidateRef = ref(db, `rooms/${candidate}`);
+        const existing = await get(candidateRef);
+        if (existing.exists()) continue;
+        roomCode = candidate;
+        roomRef = candidateRef;
+        playersRef = ref(db, `${roomPath("players")}`);
+        requestsRef = ref(db, `${roomPath("requests")}`);
+        const initialRoom = {
+          hostUid,
+          status: "LOBBY",
+          round: 1,
+          trackLength: TRACK_LENGTH,
+          winnerCount: 1,
+          startedAt: null,
+          deadlineAt: null,
+          winners: null,
+          finishOrder: null,
+          wonPlayerIds: null,
+          effects: { globalBoostUntil: 0, globalThunderUntil: 0 }
+        };
+         await set(roomRef, initialRoom);
+         roomData = initialRoom;
+         ui.roomCode.textContent = roomCode;
+         setJoinUrl();
+         history.replaceState(null, "", `${window.location.pathname}?room=${roomCode}`);
+        return;
+      }
+      throw new Error("Could not allocate a room code. Try reloading the page.");
+    }
+
+    function attachListeners() {
+      onValue(roomRef, (snapshot) => {
+        roomData = snapshot.val();
+        if (!roomData) return;
+        ui.winnerCount.value = roomData.winnerCount || 1;
+        setRaceView(["RACING", "FINISHED", "COMPLETE"].includes(roomData.status));
+        ui.nextRound.disabled = !["FINISHED", "COMPLETE"].includes(roomData.status);
+        ui.forceFinish.disabled = roomData.status !== "RACING";
+        ui.thunder.disabled = roomData.status !== "RACING";
+        ui.boost.disabled = roomData.status !== "RACING";
+        renderResultOverlay();
+        maybeBootExistingRace();
+        drawScene();
+      });
+      onValue(playersRef, (snapshot) => {
+        remotePlayers = snapshot.val() || {};
+        updateRosterFromFirebase();
+      });
+      onChildAdded(requestsRef, (snapshot) => {
+        processRequest(snapshot.key, snapshot.val(), snapshot.ref);
+      });
+      onValue(ref(db, ".info/connected"), (snapshot) => {
+        const connected = snapshot.val() === true;
+        setStatus(connected ? "HOST CONNECTED" : "HOST OFFLINE", connected ? "online" : "offline");
+      });
+    }
+
+    function maybeBootExistingRace() {
+      if (!roomData || roomData.status !== "RACING" || simulationRunning || !Object.keys(remotePlayers).length) return;
+      runtime = new Map(Object.entries(remotePlayers).map(([id, player]) => [id, toRuntime(id, player)]));
+      finishCounter = Math.max(0, ...[...runtime.values()].map((player) => Number(player.finishRank) || 0));
+      startSimulationLoop();
+    }
+
+    function startSimulationLoop() {
+      if (simulationRunning) return;
+      simulationRunning = true;
+      lastTick = now();
+      lastPublish = 0;
+      setRaceView(true);
+      simulationTimer = window.setInterval(simulationTick, 50);
+    }
+
+    function stopSimulationLoop() {
+      simulationRunning = false;
+      if (simulationTimer) window.clearInterval(simulationTimer);
+      simulationTimer = undefined;
+    }
+
+    function playerMovementMultiplier(player, timestamp) {
+      if (player.connectionState === "OFFLINE") return 0;
+      if (timestamp < player.stunnedUntil) return 0;
+      let multiplier = timestamp < player.slowedUntil ? 0.5 : 1;
+      if (timestamp < Number(roomData?.effects?.globalBoostUntil || 0)) multiplier *= 2;
+      return multiplier;
+    }
+
+    function syncRuntimeState(player) {
+      const raceState = player.raceState;
+      if (raceState === "STUNNED" && now() >= player.stunnedUntil) player.raceState = "RUNNING";
+      if (raceState === "SLOWED" && now() >= player.slowedUntil) player.raceState = "RUNNING";
+      if (player.raceState === "RUNNING" && player.stunnedUntil > now()) player.raceState = "STUNNED";
+      else if (player.raceState === "RUNNING" && player.stunnedUntil <= now() && player.slowedUntil > now()) player.raceState = "SLOWED";
+    }
+
+    function buildPlayerPatch(player) {
+      return {
+        position: Number(player.position.toFixed(3)),
+        raceState: player.raceState,
+        finishRank: player.finishRank,
+        finishAt: player.finishAt,
+        stunnedUntil: player.stunnedUntil,
+        slowedUntil: player.slowedUntil
+      };
+    }
+
+    function publishRuntime() {
+      const updates = {};
+      runtime.forEach((player, id) => {
+        updates[`${id}/race`] = buildPlayerPatch(player);
+        updates[`${id}/energy`] = player.energy;
+      });
+      update(playersRef, updates).catch(() => setStatus("SYNC RETRYING", "offline"));
+    }
+
+    function simulationTick() {
+      if (!simulationRunning || !roomData || roomData.status !== "RACING") return;
+      const timestamp = now();
+      const deltaSeconds = clamp((timestamp - lastTick) / 1000, 0, 0.25);
+      lastTick = timestamp;
+      let changed = false;
+      runtime.forEach((player) => {
+        if (["FINISHED", "DNF"].includes(player.raceState)) return;
+        syncRuntimeState(player);
+        if (timestamp >= player.stunnedUntil && timestamp >= player.slowedUntil && player.raceState !== "RUNNING") {
+          player.raceState = "RUNNING";
+          changed = true;
+        }
+        const multiplier = playerMovementMultiplier(player, timestamp);
+        if (multiplier > 0) {
+          const tapDistance = player.pendingTaps * TAP_DISTANCE * multiplier;
+          player.pendingTaps = 0;
+          const before = player.position;
+          player.position = clamp(player.position + player.speed * deltaSeconds * multiplier + tapDistance, 0, TRACK_LENGTH);
+          if (player.position !== before) changed = true;
+        }
+        if (player.position >= TRACK_LENGTH && player.raceState !== "FINISHED") {
+          finishCounter += 1;
+          player.position = TRACK_LENGTH;
+          player.raceState = "FINISHED";
+          player.finishRank = finishCounter;
+          player.finishAt = timestamp;
+          changed = true;
+        }
+        if (player.raceState === "STUNNED" && timestamp < player.stunnedUntil) changed = true;
+        if (player.raceState === "SLOWED" && timestamp < player.slowedUntil) changed = true;
+      });
+
+      if (timestamp >= Number(roomData.deadlineAt || Infinity)) {
+        finishRound(true);
+        return;
+      }
+      const complete = [...runtime.values()].every((player) => ["FINISHED", "DNF"].includes(player.raceState));
+      if (complete) {
+        finishRound(false);
+        return;
+      }
+      if (changed || timestamp - lastPublish >= PUBLISH_MS) {
+        lastPublish = timestamp;
+        publishRuntime();
+      }
+      renderLeaderboard();
+      drawScene();
+    }
+
+    function currentLeader(excludeUid = "") {
+      return rankedPlayers().find((player) => player.uid !== excludeUid && !["DNF", "FINISHED"].includes(player.raceState));
+    }
+
+    function pickMudTargets(sourceUid) {
+      return playerEntries()
+        .filter((player) => player.uid !== sourceUid && player.raceState !== "DNF" && player.raceState !== "FINISHED")
+        .sort(() => Math.random() - 0.5)
+        .slice(0, 3);
+    }
+
+    async function processRequest(requestId, request, requestRef) {
+      if (!requestId || handledRequests.has(requestId)) return;
+      handledRequests.add(requestId);
+      if (!request || !roomData || roomData.status !== "RACING") {
+        await remove(requestRef).catch(() => {});
+        return;
+      }
+      const player = runtime.get(request.playerId);
+      if (!player || player.connectionState === "OFFLINE" || ["FINISHED", "DNF"].includes(player.raceState)) {
+        await remove(requestRef).catch(() => {});
+        return;
+      }
+      if (request.type === "TAP") {
+        const delta = clamp(Math.floor(Number(request.delta) || 0), 0, 50);
+        if (delta > 0) {
+          player.pendingTaps += delta;
+          player.energy = clamp(player.energy + delta, 0, 20);
+        }
+      } else if (request.type === "BANANA") {
+        player.energy = 0;
+        const target = currentLeader(player.uid);
+        if (target) {
+          target.stunnedUntil = Math.max(target.stunnedUntil, now() + STUN_MS);
+          target.raceState = "STUNNED";
+        }
+      } else if (request.type === "MUD") {
+        player.energy = 0;
+        const targets = pickMudTargets(player.uid);
+        if (targets.length) {
+          const until = now() + MUD_MS;
+          targets.forEach((target) => {
+            target.slowedUntil = Math.max(target.slowedUntil, until);
+            if (target.raceState !== "STUNNED") target.raceState = "SLOWED";
+          });
+          const startedAt = now();
+          targets.forEach((target, index) => {
+            mudEffects.push({
+              targetUid: target.uid,
+              startedAt,
+              seed: hashString(`${target.uid}:${startedAt}:${index}`)
+            });
+          });
+        }
+      }
+      await remove(requestRef).catch(() => {});
+      publishRuntime();
+    }
+
+    async function startRace() {
+      if (roomData?.status !== "LOBBY") return;
+      const entries = Object.entries(remotePlayers).filter(([, player]) => player.profile?.name);
+      if (entries.length < 2) return;
+      const winnerCount = clamp(Math.floor(Number(ui.winnerCount.value) || 1), 1, entries.length);
+      const timestamp = now();
+      finishCounter = 0;
+      runtime = new Map(entries.map(([id, player]) => {
+        const next = toRuntime(id, player);
+        next.position = 0;
+        next.raceState = "RUNNING";
+        next.finishRank = null;
+        next.finishAt = null;
+        next.stunnedUntil = 0;
+        next.slowedUntil = 0;
+        next.energy = 0;
+        next.pendingTaps = 0;
+        next.speed = 4 + Math.random() * 12;
+        return [id, next];
+      }));
+      mudEffects = [];
+      distributePlayersVertically();
+      const updates = {
+        status: "RACING",
+        round: Number(roomData.round) || 1,
+        trackLength: TRACK_LENGTH,
+        winnerCount,
+        startedAt: timestamp,
+        deadlineAt: timestamp + ROUND_LIMIT_MS,
+        winners: null,
+        finishOrder: null,
+        "effects/globalBoostUntil": 0,
+        "effects/globalThunderUntil": 0
+      };
+      runtime.forEach((player, id) => {
+        updates[`players/${id}/race`] = buildPlayerPatch(player);
+        updates[`players/${id}/energy`] = 0;
+      });
+      await update(roomRef, updates);
+      roomData = { ...roomData, ...updates };
+      startSimulationLoop();
+    }
+
+    async function finishRound(forceFinish) {
+      if (!simulationRunning || roomData?.status !== "RACING") return;
+      if (forceFinish) {
+        runtime.forEach((player) => {
+          if (!["FINISHED", "DNF"].includes(player.raceState)) {
+            player.raceState = "DNF";
+            player.pendingTaps = 0;
+          }
+        });
+      }
+      const order = [...runtime.values()]
+        .filter((player) => player.raceState === "FINISHED")
+        .sort((a, b) => (a.finishRank || 999) - (b.finishRank || 999));
+      const finishOrder = {};
+      order.forEach((player) => {
+        finishOrder[player.uid] = { finishRank: player.finishRank, name: player.name };
+      });
+      const existingWins = { ...(roomData.wonPlayerIds || {}) };
+      const winners = {};
+      const wanted = clamp(Number(roomData.winnerCount) || 1, 1, runtime.size);
+      for (const player of order) {
+        if (winners[player.uid] || existingWins[player.uid]) continue;
+        if (Object.keys(winners).length >= wanted) break;
+        winners[player.uid] = { finishRank: player.finishRank, name: player.name };
+        existingWins[player.uid] = true;
+      }
+      const nextStatus = Object.keys(existingWins).length >= runtime.size ? "COMPLETE" : "FINISHED";
+      const updates = {
+        status: nextStatus,
+        deadlineAt: null,
+        winners,
+        finishOrder,
+        wonPlayerIds: existingWins,
+        "effects/globalBoostUntil": 0,
+        "effects/globalThunderUntil": 0
+      };
+      runtime.forEach((player, id) => {
+        updates[`players/${id}/race`] = buildPlayerPatch(player);
+        updates[`players/${id}/energy`] = 0;
+      });
+      stopSimulationLoop();
+      await update(roomRef, updates);
+      roomData = { ...roomData, ...updates };
+      renderResultOverlay();
+      confetti({ particleCount: 220, spread: 105, origin: { y: 0.58 }, colors: ["#ffcf66", "#66e3ff", "#ff6b9f", "#a6f36f"] });
+    }
+
+    async function applyGlobalThunder() {
+      if (roomData?.status !== "RACING") return;
+      const until = now() + STUN_MS;
+      roomData.effects = { ...(roomData.effects || {}), globalThunderUntil: until };
+      runtime.forEach((player) => {
+        if (!["FINISHED", "DNF"].includes(player.raceState)) {
+          player.stunnedUntil = Math.max(player.stunnedUntil, until);
+          player.raceState = "STUNNED";
+        }
+      });
+      await update(roomRef, { "effects/globalThunderUntil": until });
+      publishRuntime();
+    }
+
+    async function applyGlobalBoost() {
+      if (roomData?.status !== "RACING") return;
+      const until = now() + 3000;
+      roomData.effects = { ...(roomData.effects || {}), globalBoostUntil: until };
+      await update(roomRef, { "effects/globalBoostUntil": until });
+    }
+
+    async function nextRound() {
+      if (!roomData || !["FINISHED", "COMPLETE"].includes(roomData.status)) return;
+      mudEffects = [];
+      const nextRoundNumber = (Number(roomData.round) || 1) + 1;
+      const updates = {
+        status: "LOBBY",
+        round: nextRoundNumber,
+        startedAt: null,
+        deadlineAt: null,
+        winners: null,
+        finishOrder: null,
+        "effects/globalBoostUntil": 0,
+        "effects/globalThunderUntil": 0,
+        wonPlayerIds: null
+      };
+      runtime.forEach((player, id) => {
+        player.position = 0;
+        player.raceState = "READY";
+        player.finishRank = null;
+        player.finishAt = null;
+        player.stunnedUntil = 0;
+        player.slowedUntil = 0;
+        player.energy = 0;
+        player.pendingTaps = 0;
+        updates[`players/${id}/race`] = buildPlayerPatch(player);
+        updates[`players/${id}/energy`] = 0;
+      });
+      await update(roomRef, updates);
+      roomData = { ...roomData, ...updates };
+      closeOverlay();
+      setRaceView(false);
+    }
+
+    function buildClientUrl() {
+      const clientUrl = new URL("./client.html", window.location.href);
+      clientUrl.search = "";
+      clientUrl.searchParams.set("room", roomCode);
+      clientUrl.hash = "";
+      return clientUrl.href;
+    }
+
+    function setJoinUrl() {
+      const clientUrl = buildClientUrl();
+      ui.joinUrl.value = clientUrl;
+      ui.joinUrl.title = clientUrl;
+      $("qrcode").replaceChildren();
+      new QRCode($("qrcode"), { text: clientUrl, width: 190, height: 190, colorDark: "#13152b", colorLight: "#ffffff" });
+
+      const localOnly = window.location.protocol === "file:" || ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
+      ui.joinUrlHint.textContent = localOnly
+        ? "Local URL only: phones cannot use localhost. Use deployed HTTPS or this computer's LAN IP."
+        : "Scan the QR code or copy this URL to join.";
+      ui.joinUrlHint.dataset.type = localOnly ? "warning" : "neutral";
+    }
+
+    function selectJoinUrl() {
+      ui.joinUrl.focus();
+      ui.joinUrl.select();
+    }
+
+    async function copyJoinUrl() {
+      const value = ui.joinUrl.value;
+      if (!value || value === "Preparing...") return;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+        } else {
+          selectJoinUrl();
+          if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
+        }
+        ui.copy.textContent = "Copied";
+        window.setTimeout(() => { ui.copy.textContent = "Copy URL"; }, 1200);
+      } catch {
+        selectJoinUrl();
+        ui.copy.textContent = "Select URL";
+        window.setTimeout(() => { ui.copy.textContent = "Copy URL"; }, 1800);
+      }
+    }
+
+    window.addEventListener("resize", drawScene);
+    ui.start.addEventListener("click", () => startRace().catch((error) => setStatus(error.message, "offline")));
+    ui.thunder.addEventListener("click", () => applyGlobalThunder().catch(() => {}));
+    ui.boost.addEventListener("click", () => applyGlobalBoost().catch(() => {}));
+    ui.forceFinish.addEventListener("click", () => finishRound(true).catch(() => {}));
+    ui.nextRound.addEventListener("click", () => nextRound().catch(() => {}));
+    ui.resultClose.addEventListener("click", closeOverlay);
+    ui.copy.addEventListener("click", copyJoinUrl);
+    ui.joinUrl.addEventListener("click", selectJoinUrl);
+    ui.winnerCount.addEventListener("input", () => {
+      if (!roomRef || roomData?.status !== "LOBBY") return;
+      const count = clamp(Math.floor(Number(ui.winnerCount.value) || 1), 1, Math.max(1, runtime.size));
+      ui.winnerCount.value = count;
+      update(roomRef, { winnerCount: count }).catch(() => {});
+    });
+
+    async function boot() {
+      if (isPlaceholder) {
+        fail("Firebase is not configured.", "Replace firebaseConfig in host.html, enable Anonymous Auth, create Realtime Database, and deploy firebase-database.rules.json.");
+        return;
+      }
+      try {
+        const app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getDatabase(app);
+        const credential = await signInAnonymously(auth);
+        hostUid = credential.user.uid;
+
+        const existingRoom = new URLSearchParams(window.location.search).get("room");
+        if (existingRoom) {
+          const existingRoomRef = ref(db, `rooms/${existingRoom}`);
+          const roomSnap = await get(existingRoomRef);
+          if (roomSnap.exists() && roomSnap.val().hostUid === hostUid) {
+            roomCode = existingRoom;
+            roomRef = existingRoomRef;
+            playersRef = ref(db, `rooms/${roomCode}/players`);
+            requestsRef = ref(db, `rooms/${roomCode}/requests`);
+             roomData = roomSnap.val();
+             ui.roomCode.textContent = roomCode;
+             setJoinUrl();
+             history.replaceState(null, "", `${window.location.pathname}?room=${roomCode}`);
+            ui.setup.classList.add("hidden");
+            ui.app.classList.remove("hidden");
+            setStatus("RECONNECTED", "online");
+            attachListeners();
+            return;
+          }
+        }
+
+        await createRoom();
+        ui.setup.classList.add("hidden");
+        ui.app.classList.remove("hidden");
+        setStatus("CREATING ROOM", "online");
+        attachListeners();
+      } catch (error) {
+        console.error(error);
+        fail("Firebase setup failed.", error.message || "Check the Firebase config, Authentication, Database URL, and Rules.");
+      }
+    }
+
+    window.addEventListener("DOMContentLoaded", boot);
+  </script>
+  <style>
+    :root { color-scheme: dark; --ink: #f5f2ff; --muted: #9ca8c9; --panel: rgba(19, 23, 51, .84); --line: rgba(145, 164, 225, .18); --yellow: #ffcf66; --cyan: #66e3ff; --pink: #ff6b9f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; color: var(--ink); background: radial-gradient(circle at 18% 0%, #262252 0, #0b0d1e 42%, #070812 100%); font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: .42; }
+    .hidden { display: none !important; }
+    .app-shell { min-height: 100vh; padding: 28px clamp(16px, 4vw, 64px) 42px; }
+    .topbar { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 24px; }
+    .eyebrow, .section-label, .kicker { color: var(--yellow); font: 700 11px/1.2 ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .18em; text-transform: uppercase; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: clamp(28px, 4vw, 54px); line-height: .98; letter-spacing: -.05em; max-width: 680px; }
+    h2 { font-size: clamp(22px, 3vw, 34px); letter-spacing: -.04em; }
+    .subhead { margin-top: 12px; max-width: 620px; color: var(--muted); line-height: 1.55; }
+    .connection-pill { padding: 9px 12px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font: 700 11px ui-monospace, monospace; white-space: nowrap; }
+    .connection-pill[data-type="online"] { color: #a6f36f; border-color: rgba(166,243,111,.35); }
+    .connection-pill[data-type="offline"] { color: #ff8b8b; border-color: rgba(255,139,139,.35); }
+    .panel { border: 1px solid var(--line); border-radius: 26px; background: var(--panel); box-shadow: 0 24px 70px rgba(0,0,0,.22); backdrop-filter: blur(16px); }
+    .setup-card { max-width: 700px; margin: 14vh auto; padding: 34px; }
+    .setup-card p { margin-top: 12px; color: var(--muted); line-height: 1.6; }
+    .setup-card code { color: var(--yellow); }
+    .lobby-grid { display: grid; grid-template-columns: minmax(280px, .85fr) minmax(360px, 1.4fr); gap: 20px; }
+    .room-card { padding: 28px; display: flex; flex-direction: column; gap: 18px; }
+    .room-code { font: 800 clamp(60px, 10vw, 116px)/.9 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--yellow); letter-spacing: .08em; text-shadow: 0 0 36px rgba(255,207,102,.25); }
+    .qr-wrap { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+    #qrcode { padding: 10px; border-radius: 12px; background: white; width: 210px; height: 210px; }
+    .join-url { display: block; width: min(330px, 100%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; outline: 0; overflow: hidden; color: var(--cyan); background: rgba(8,11,29,.72); font: 12px/1.5 ui-monospace, monospace; text-overflow: ellipsis; white-space: nowrap; }
+    .join-url:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(102,227,255,.12); }
+    .join-url-hint { max-width: 330px; margin-top: 8px; }
+    .join-url-hint[data-type="warning"] { color: var(--yellow); }
+    .subtle { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .copy-btn, .ghost-btn, .primary-btn, .danger-btn { border: 0; border-radius: 13px; padding: 12px 16px; font-weight: 800; transition: transform .18s ease, filter .18s ease; }
+    .copy-btn:hover, .ghost-btn:hover, .primary-btn:hover, .danger-btn:hover { transform: translateY(-2px); filter: brightness(1.08); }
+    .copy-btn, .ghost-btn { color: var(--ink); background: rgba(145,164,225,.14); border: 1px solid var(--line); }
+    .primary-btn { color: #13152b; background: var(--yellow); box-shadow: 0 12px 28px rgba(255,207,102,.2); }
+    .danger-btn { color: white; background: #a44868; }
+    .start-btn { margin-top: auto; width: 100%; padding: 18px; font-size: 18px; }
+    .roster-panel { padding: 28px; }
+    .panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .count-badge { color: var(--cyan); font: 800 14px ui-monospace, monospace; }
+    .settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; }
+    .settings-row label { color: var(--muted); font-size: 13px; }
+    .settings-row input { width: 70px; padding: 8px; color: var(--ink); border: 1px solid var(--line); border-radius: 9px; background: #0b0e20; text-align: center; }
+    .player-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; max-height: 520px; overflow: auto; padding-right: 4px; }
+    .player-card { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 14px; background: rgba(8,11,29,.6); min-width: 0; }
+    .player-card-avatar { font-size: 26px; }
+    .player-card strong, .player-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .player-card strong { font-size: 13px; }
+    .player-card small { margin-top: 4px; font: 700 9px ui-monospace, monospace; }
+    .online { color: #a6f36f; }
+    .offline { color: #ff8b8b; }
+    .empty-roster { grid-column: 1/-1; padding: 48px 12px; color: var(--muted); text-align: center; }
+    .race-shell { display: grid; grid-template-columns: minmax(0, 3fr) minmax(260px, 1fr); gap: 16px; min-height: calc(100vh - 170px); }
+    .stage-panel { min-height: 560px; overflow: hidden; }
+    .stage-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 15px 20px; border-bottom: 1px solid var(--line); }
+    .stage-title { color: var(--cyan); font: 800 13px ui-monospace, monospace; letter-spacing: .1em; }
+    .stage-status { color: var(--muted); font: 700 11px ui-monospace, monospace; }
+    #race-canvas { display: block; width: 100%; height: calc(100vh - 245px); min-height: 500px; }
+    .leader-panel { padding: 20px; }
+    .leaderboard { display: flex; flex-direction: column; gap: 8px; }
+    .leader-row { display: grid; grid-template-columns: 31px 28px minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 10px 8px; border: 1px solid transparent; border-radius: 12px; background: rgba(8,11,29,.58); }
+    .leader-row.podium { border-color: rgba(255,207,102,.24); background: rgba(255,207,102,.08); }
+    .leader-rank { color: var(--yellow); font: 800 12px ui-monospace, monospace; }
+    .leader-avatar { font-size: 21px; }
+    .leader-name { overflow: hidden; color: var(--ink); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+    .leader-state { color: var(--muted); font: 700 10px ui-monospace, monospace; }
+    .toolbar { position: fixed; right: 20px; bottom: 20px; left: 20px; display: flex; justify-content: center; gap: 10px; z-index: 5; pointer-events: none; }
+    .toolbar button { pointer-events: auto; }
+    .toolbar .ghost-btn { background: rgba(14,18,42,.94); }
+    .result-overlay { position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(4,5,14,.76); backdrop-filter: blur(12px); z-index: 10; }
+    .result-card { width: min(560px, 100%); padding: 32px; border: 1px solid rgba(255,207,102,.45); border-radius: 28px; background: linear-gradient(150deg, #222044, #0d1026); box-shadow: 0 30px 100px rgba(0,0,0,.48); text-align: center; }
+    .result-card h2 { margin-top: 8px; font-size: clamp(32px, 7vw, 58px); }
+    .result-winners { display: grid; gap: 10px; margin: 24px 0; }
+    .winner-item { display: grid; grid-template-columns: 40px 1fr auto; align-items: center; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.05); text-align: left; }
+    .winner-item span { font-size: 29px; }
+    .winner-item strong { font-size: 17px; }
+    .winner-item small { color: var(--muted); font: 700 10px ui-monospace, monospace; }
+    .result-empty { color: var(--muted); }
+    @media (max-width: 880px) { .lobby-grid, .race-shell { grid-template-columns: 1fr; } .race-shell { min-height: auto; } #race-canvas { height: 55vh; min-height: 420px; } .leader-panel { min-height: 260px; } }
+    @media (max-width: 560px) { .app-shell { padding: 18px 12px 100px; } .topbar { flex-direction: column; } .room-card, .roster-panel, .leader-panel { padding: 20px; } .qr-wrap { justify-content: center; } .toolbar { right: 10px; bottom: 10px; left: 10px; flex-wrap: wrap; } .toolbar button { flex: 1 1 42%; font-size: 12px; } .player-grid { grid-template-columns: repeat(2, 1fr); } }
+  </style>
+</head>
+<body>
+  <div id="setup-error" class="setup-card panel hidden">
+    <div class="eyebrow">Setup required</div>
+    <h2>Firebase is not ready</h2>
+    <p id="setup-hint">Replace the Firebase config in this file, enable Anonymous Authentication, create Realtime Database, and deploy the included rules.</p>
+  </div>
+
+  <div id="app" class="app-shell hidden">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">Battle Royale Race / Host Console</div>
+        <h1>Make the room loud.<br><span style="color:var(--yellow)">Make the finish count.</span></h1>
+        <p class="subhead">The Host is the trusted referee. Keep this screen open on the stage display while runners join from their phones.</p>
+      </div>
+      <div id="connection-status" class="connection-pill">CONNECTING</div>
+    </header>
+
+    <section id="lobby-view" class="lobby-grid">
+      <article class="room-card panel">
+        <div class="section-label">Join code</div>
+        <div id="room-code" class="room-code">----</div>
+        <div class="qr-wrap">
+          <div id="qrcode" aria-label="QR code for joining the race"></div>
+          <div>
+            <div class="section-label">Phone URL</div>
+            <input id="join-url" class="join-url" type="url" value="Preparing..." readonly aria-label="Client join URL">
+            <p id="join-url-hint" class="subtle join-url-hint" aria-live="polite"></p>
+            <button id="copy-url" class="copy-btn" type="button">Copy URL</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <label for="winner-count">New winners this round</label>
+          <input id="winner-count" type="number" min="1" max="100" value="1" inputmode="numeric">
+        </div>
+        <button id="start-race" class="primary-btn start-btn" type="button" disabled>🚀 Start Race</button>
+      </article>
+
+      <article class="roster-panel panel">
+        <div class="panel-heading">
+          <div>
+            <div class="section-label">Live roster</div>
+            <h2>Runners in the room</h2>
+          </div>
+          <div id="player-count" class="count-badge">0 / 100</div>
+        </div>
+        <p class="subtle" style="margin-bottom:18px">At least two runners are required. The roster locks when the round starts.</p>
+        <div id="player-grid" class="player-grid"></div>
+      </article>
+    </section>
+
+    <section id="race-view" class="race-shell hidden">
+      <article class="stage-panel panel">
+        <div class="stage-header">
+          <div class="stage-title">LIVE TRACK / 1000M</div>
+          <div id="race-status" class="stage-status">LOBBY</div>
+        </div>
+        <canvas id="race-canvas" aria-label="Live race track"></canvas>
+      </article>
+      <aside class="leader-panel panel">
+        <div class="section-label">Arcade board</div>
+        <h2 style="margin:7px 0 20px">TOP 10</h2>
+        <div id="leaderboard" class="leaderboard"></div>
+      </aside>
+    </section>
+  </div>
+
+  <div id="toolbar" class="toolbar hidden" aria-label="Host controls">
+    <button id="global-thunder" class="ghost-btn" type="button">⚡ Global Thunder</button>
+    <button id="global-boost" class="ghost-btn" type="button">🚀 Global Boost</button>
+    <button id="force-finish" class="danger-btn" type="button">⏹ Force Finish</button>
+    <button id="next-round" class="primary-btn" type="button" disabled>🔄 Next Round</button>
+  </div>
+
+  <div id="result-overlay" class="result-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="result-title">
+    <div class="result-card">
+      <div id="result-kicker" class="kicker">ROUND RESULTS</div>
+      <h2 id="result-title">New winners crowned</h2>
+      <div id="result-winners" class="result-winners"></div>
+      <button id="result-close" class="ghost-btn" type="button">View full leaderboard</button>
+    </div>
+  </div>
+</body>
+</html>

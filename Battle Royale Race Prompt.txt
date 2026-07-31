@@ -1,0 +1,221 @@
+System Prompt / Complete Specification: "Battle Royale Race"
+
+Act as a Principal Frontend Engineer. Build a casual, client-side multiplayer party race game called "Battle Royale Race" for an internal entertainment event.
+
+The game has no custom server or build step. It consists of static HTML files hosted on GitHub Pages or another static web server. Firebase Realtime Database is the managed synchronization service; therefore describe the architecture as "static frontend with Firebase BaaS", not "zero-backend". Do not claim that Firebase bypasses every corporate firewall. Use the Firebase SDK's normal WebSocket connection and its built-in long-polling fallback.
+
+The target is approximately 100 players plus one Host. This is a trusted, casual event game, not a security-sensitive product. Do not build anti-cheat, payments, account systems, or custom Cloud Functions. Still prevent accidental state conflicts: the Host page is the trusted game referee, while clients only submit their own tap and item requests.
+
+## Deliverables
+
+Generate these complete, runnable files with no truncation:
+
+- `host.html`: Host / TV stage screen.
+- `client.html`: Mobile controller.
+- `firebase-database.rules.json`: Minimal Firebase Realtime Database rules required by the two HTML files.
+
+Every HTML file must be self-contained apart from the CDN imports and the Firebase project configuration placeholder. Do not use NPM, Node.js, bundlers, modules hosted locally, or a backend server.
+
+## CDN and Firebase Requirements
+
+Use these pinned CDN versions. Import only the libraries used by each page, always from the document head:
+
+- Firebase JS SDK 10.12.2 modular CDN modules from `https://www.gstatic.com/firebasejs/10.12.2/`.
+- Firebase App, Authentication, and Realtime Database modules.
+- Tailwind CSS CDN: `https://cdn.tailwindcss.com`.
+- QRCode.js 1.0.0: `https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js`.
+- Canvas Confetti 1.5.1: `https://cdn.jsdelivr.net/npm/canvas-confetti@1.5.1/dist/confetti.browser.min.js`.
+
+Import all third-party scripts from the document head. Firebase uses an inline `type="module"` script in the head. Use this placeholder in both pages and make it obvious where users replace values:
+
+```js
+const firebaseConfig = {
+  apiKey: "REPLACE_WITH_FIREBASE_API_KEY",
+  authDomain: "REPLACE_WITH_FIREBASE_AUTH_DOMAIN",
+  databaseURL: "https://REPLACE_WITH_FIREBASE_PROJECT_ID-default-rtdb.firebaseio.com",
+  projectId: "REPLACE_WITH_FIREBASE_PROJECT_ID",
+  storageBucket: "REPLACE_WITH_FIREBASE_STORAGE_BUCKET",
+  messagingSenderId: "REPLACE_WITH_FIREBASE_MESSAGING_SENDER_ID",
+  appId: "REPLACE_WITH_FIREBASE_APP_ID"
+};
+```
+
+The setup instructions shown in the pages must tell the operator to enable Anonymous Authentication, create a Realtime Database, deploy `firebase-database.rules.json`, and replace the config in both pages. Firebase web config is not a password, but database rules are still required.
+
+## Game Model and Authority
+
+The Host is authoritative for the game simulation. This is a reliability choice for a casual game, not a strong anti-cheat system.
+
+- Clients may write their own profile, presence, and request records only.
+- Clients may never write position, race state, winner state, finish order, energy, or another player's data.
+- The Host consumes tap and item requests, advances players, applies effects, determines finish order, and writes the official state.
+- The Host runs a time-based simulation loop. Canvas rendering may use `requestAnimationFrame`, but movement must be calculated from elapsed time rather than assuming every frame is 1/60 second.
+- The Host publishes player state roughly 10 times per second. It may render locally at 60 FPS using interpolation.
+- If the Host page is closed, the room may stop progressing. The Host page must clearly show that it is the referee connection.
+
+## Room and Player Lifecycle
+
+- A Host page creates a random 4-digit room code on load and checks for a collision before creating the room.
+- The QR code points to the deployed `client.html?room=ROOM_CODE` URL. Use the current static page URL as the base instead of hard-coding localhost.
+- A room starts in `LOBBY` with `round: 1`, `trackLength: 1000`, and a configurable `winnerCount` defaulting to 1.
+- Anyone with the room code can register in the lobby.
+- Registration requires a non-empty display name and one avatar from a fixed emoji list.
+- Exact duplicate names are rejected case-insensitively during registration.
+- At least 2 registered players are required to start a round.
+- Starting a round locks the roster. New players cannot join while the room is `RACING` or `FINISHED`.
+- An existing registered player may reconnect after a refresh or network interruption.
+- A player that disconnects remains in the roster, is marked `OFFLINE`, and is paused. A 10-second stale threshold is used for display purposes.
+- A disconnected player is not removed automatically. A player still unfinished after the 180-second round deadline becomes `DNF`.
+- The Host has a `Force Finish` control that marks all unfinished players `DNF` and resolves the round immediately.
+- `Next Round` is available after `FINISHED`. It resets positions, per-round effects, race states, and energy, but keeps the roster and win history. New players may join in the new lobby.
+- If every registered player has already won, the room becomes `COMPLETE` and no further round may start. A new room is required for a new event.
+
+## Official Realtime Database Shape
+
+Use this shape. Firebase objects keyed by UID or generated event ID are expected:
+
+```json
+{
+  "rooms": {
+    "1234": {
+      "hostUid": "firebase-auth-uid",
+      "status": "LOBBY",
+      "round": 1,
+      "trackLength": 1000,
+      "winnerCount": 1,
+      "startedAt": null,
+      "deadlineAt": null,
+      "winners": {},
+      "finishOrder": {},
+      "wonPlayerIds": {},
+      "effects": {
+        "globalBoostUntil": 0,
+        "globalThunderUntil": 0
+      },
+      "players": {
+        "playerUid": {
+          "profile": { "name": "Alex", "avatar": "🐱" },
+          "connection": { "state": "ONLINE", "lastSeen": 0 },
+          "race": {
+            "position": 0,
+            "raceState": "READY",
+            "finishRank": null,
+            "finishAt": null,
+            "stunnedUntil": 0,
+            "slowedUntil": 0
+          },
+          "energy": 0
+        }
+      },
+      "requests": {
+        "requestId": {
+          "type": "TAP",
+          "playerId": "playerUid",
+          "delta": 3,
+          "createdAt": 0
+        }
+      }
+    }
+  }
+}
+```
+
+Separate `connection.state` from `race.raceState`. Valid connection states are `ONLINE` and `OFFLINE`. Valid race states are `READY`, `RUNNING`, `STUNNED`, `SLOWED`, `FINISHED`, and `DNF`.
+
+Requests use `type: TAP`, `BANANA`, or `MUD`. A client batches taps locally and submits one TAP request every 200ms. The Host deletes processed requests. Item requests are validated against Host-maintained energy and current round state.
+
+## Host Page
+
+### Lobby
+
+- Generate and display a prominent 4-digit room code.
+- Render a QR code for the full client URL and show a copyable join URL.
+- Show live room connection status.
+- Show a numeric `winnerCount` control. Clamp it to at least 1.
+- Show the number of registered players and a responsive player avatar grid.
+- Show each player's name, avatar, and online/offline badge.
+- Do not include candidate import or pre-populated candidate slots.
+- Disable `Start Race` while fewer than 2 players are registered.
+
+### Race Stage
+
+- Use a responsive split layout: approximately 75% canvas and 25% leaderboard on wide screens.
+- Use an HTML5 2D canvas and five wide horizontal lanes. Do not create 100 narrow lanes.
+- Stagger player Y positions across the lanes and depth-sort by Y so lower players draw in front.
+- Draw a finish line and progress indication.
+- For the top 5 and bottom 3 active finishers, draw the full display name above the emoji avatar with a highlighted tag.
+- Draw only compact emoji avatars for the middle pack.
+- Draw spinning `😵` and `STUNNED` for stunned players.
+- Draw `OFFLINE`, `DNF`, and `FINISHED` indicators without hiding the player.
+- Show a dynamic TOP 10 leaderboard ordered by position, then finish rank, then name.
+- Show rank and progress for all players in the data used by the Host.
+
+### Host Controls
+
+- `Global Thunder`: set a global stun effect for 1.5 seconds.
+- `Global Boost`: set a global 2x movement effect for 3 seconds.
+- `Force Finish`: mark unfinished players DNF and resolve the round.
+- `Next Round`: reset the round only when the room is `FINISHED`.
+- Disable controls that do not apply to the current state.
+
+### Round Resolution
+
+- Every online player automatically moves at 10 distance units per second.
+- A tap adds 2 distance units.
+- Mud multiplies movement by 0.5 for 2 seconds.
+- Global Boost multiplies movement by 2 for 3 seconds.
+- Stun multiplies movement by 0 and blocks taps for 1.5 seconds.
+- On reaching 1000, clamp position, mark `FINISHED`, and assign the next finish rank.
+- Keep racing until every player is `FINISHED` or `DNF`, or until `Force Finish` is used.
+- Select winners by walking `finishOrder` and skipping IDs in `wonPlayerIds` until `winnerCount` eligible players are selected.
+- If fewer eligible players remain than `winnerCount`, award all remaining eligible players.
+- Save the selected IDs in both `winners` and `wonPlayerIds`.
+- Set room status to `FINISHED`, show the complete result overlay, and trigger confetti after winners are selected.
+
+## Client Page
+
+### Registration
+
+- Read and validate the `room` query parameter.
+- Sign in anonymously to Firebase.
+- If this UID already has a profile in the room, reconnect automatically.
+- Otherwise show Name input, fixed emoji avatar choices, and a Join button.
+- Reject empty names, names longer than 20 characters, duplicate names, full rooms, and new joins after race start.
+
+### Game Header
+
+- Show the player's avatar and name.
+- Show `Rank: #X / TOTAL` based on the latest room player snapshot.
+- Show the distance gap behind the leader.
+- Show Firebase connection state and the player's room presence state.
+- Show a waiting message in `LOBBY`, race state in `RACING`, and the winners in `FINISHED` or `COMPLETE`.
+
+### Tap and Items
+
+- Use a large touch-friendly `TAP TO BOOST` button.
+- Increment local `localTapBuffer` on every tap and show immediate local feedback.
+- Run a 200ms flush interval. Submit the buffered delta as one atomic request and reset only after a successful write.
+- Trigger `navigator.vibrate(30)` when available, but do not require vibration.
+- Render floating `+2` feedback at tap coordinates.
+- Energy fills by one per accepted tap and reaches 100% after 20 taps.
+- Disable item buttons below 100% energy.
+- Banana submits a `BANANA` request.
+- Mud submits a `MUD` request.
+- The Host is responsible for consuming the request and resetting energy.
+
+### Stun and Disconnect Feedback
+
+- Listen to the player's own race state.
+- When the state becomes `STUNNED`, show a red flash, attempt `vibrate([100,50,100])`, show a warning overlay, and block taps until the Host-provided timeout expires.
+- When the player is `OFFLINE`, show an offline state and disable tap and item actions.
+- Register Realtime Database `onDisconnect()` presence writes and send a lightweight heartbeat every 3 seconds.
+
+## Validation and Quality Bar
+
+- Verify both files load without a build step.
+- Verify Firebase configuration failure produces a visible setup message rather than a blank page.
+- Verify a Host can create a room and a Client can join it.
+- Verify duplicate names and fewer-than-two-player start behavior.
+- Verify tap batching, energy, item actions, global effects, stun, offline pause, reconnect, finish order, DNF timeout, multi-winner selection, and Next Round.
+- Keep all user-supplied names escaped through DOM text APIs; do not inject them with `innerHTML`.
+- Use accessible buttons, visible focus states, readable contrast, and responsive layouts for mobile and TV displays.

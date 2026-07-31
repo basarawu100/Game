@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b19">
+  <link rel="icon" href="data:,">
+  <title>Battle Royale Race | Runner</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.5.1/dist/confetti.browser.min.js"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+    import {
+      getDatabase,
+      ref,
+      get,
+      set,
+      update,
+      push,
+      onValue,
+      onDisconnect,
+      serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    // Replace every value below with the Firebase web app config.
+    const firebaseConfig = {
+      apiKey: "AIzaSyCpZ6yfzflFZeJumFUrJcQVfaX5SVD9C9M",
+      authDomain: "battle-royale-race-486e6.firebaseapp.com",
+      databaseURL: "https://battle-royale-race-486e6-default-rtdb.asia-southeast1.firebasedatabase.app",
+      projectId: "battle-royale-race-486e6",
+      storageBucket: "battle-royale-race-486e6.firebasestorage.app",
+      messagingSenderId: "835188534406",
+      appId: "1:835188534406:web:3c663c88523ca52c77f507"
+    };
+
+    const MAX_PLAYERS = 100;
+    const MAX_NAME_LENGTH = 20;
+    const TAP_FLUSH_MS = 200;
+    const HEARTBEAT_MS = 3000;
+    const AVATARS = ["🐱", "🐶", "🦊", "🐼", "🐸", "🐵", "🦄", "🐯", "🐨", "🐙", "🦁", "🐰"];
+
+    const $ = (id) => document.getElementById(id);
+    const ui = {
+      setup: $("setup-error"),
+      app: $("app"),
+      roomLabel: $("room-label"),
+      connection: $("connection-status"),
+      registration: $("registration-view"),
+      registrationForm: $("registration-form"),
+      name: $("player-name"),
+      avatarChoices: $("avatar-choices"),
+      joinButton: $("join-button"),
+      registrationMessage: $("registration-message"),
+      waiting: $("waiting-view"),
+      waitingCount: $("waiting-count"),
+      race: $("race-view"),
+      playerAvatar: $("player-avatar"),
+      playerName: $("player-name-label"),
+      rank: $("rank-value"),
+      distance: $("distance-value"),
+      raceState: $("race-state"),
+      progress: $("distance-progress"),
+      tapZone: $("tap-zone"),
+      tapHint: $("tap-hint"),
+      energyFill: $("energy-fill"),
+      energyLabel: $("energy-label"),
+      banana: $("banana-button"),
+      mud: $("mud-button"),
+      offlineBanner: $("offline-banner"),
+      finishedCard: $("finished-card"),
+      finishedTitle: $("finished-title"),
+      winnerList: $("winner-list"),
+      stunOverlay: $("stun-overlay"),
+      mudOverlay: $("mud-overlay"),
+      errorView: $("setup-error"),
+      errorTitle: $("error-title"),
+      errorText: $("error-text")
+    };
+
+    let db;
+    let auth;
+    let uid;
+    let roomCode;
+    let roomRef;
+    let playersRef;
+    let requestsRef;
+    let presenceRef;
+    let roomData = null;
+    let players = {};
+    let selectedAvatar = AVATARS[0];
+    let joined = false;
+    let firebaseConnected = false;
+    let localTapBuffer = 0;
+    let localEnergy = 0;
+    let energyRequestPending = false;
+    let flushing = false;
+    let heartbeatTimer;
+    let previousRaceState = "READY";
+
+    const isPlaceholder = Object.values(firebaseConfig).some((value) => String(value).includes("REPLACE_WITH"));
+    const normalized = (value) => value.trim().toLocaleLowerCase();
+
+    function showError(title, message) {
+      ui.errorTitle.textContent = title;
+      ui.errorText.textContent = message;
+      ui.errorView.classList.remove("hidden");
+      ui.app.classList.add("hidden");
+    }
+
+    function roomPath(suffix = "") {
+      return `rooms/${roomCode}${suffix ? `/${suffix}` : ""}`;
+    }
+
+    function playerRecord() {
+      return players[uid] || {};
+    }
+
+    function raceRecord(player = playerRecord()) {
+      return player.race || { position: 0, raceState: "READY", stunnedUntil: 0, slowedUntil: 0 };
+    }
+
+    function isExistingPlayer() {
+      return Boolean(players[uid]?.profile?.name);
+    }
+
+    function setConnectionStatus(text, state = "neutral") {
+      ui.connection.textContent = text;
+      ui.connection.dataset.state = state;
+    }
+
+    function createAvatarChoices() {
+      ui.avatarChoices.replaceChildren();
+      AVATARS.forEach((avatar, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `avatar-choice ${index === 0 ? "selected" : ""}`;
+        button.textContent = avatar;
+        button.setAttribute("aria-label", `Choose avatar ${avatar}`);
+        button.addEventListener("click", () => {
+          selectedAvatar = avatar;
+          ui.avatarChoices.querySelectorAll("button").forEach((item) => item.classList.remove("selected"));
+          button.classList.add("selected");
+        });
+        ui.avatarChoices.append(button);
+      });
+    }
+
+    function rankedPlayers() {
+      return Object.entries(players).filter(([, player]) => player.profile?.name).map(([id, player]) => ({ id, player })).sort((a, b) => {
+        const aRace = raceRecord(a.player);
+        const bRace = raceRecord(b.player);
+        const positionDiff = (Number(bRace.position) || 0) - (Number(aRace.position) || 0);
+        if (positionDiff) return positionDiff;
+        if (aRace.finishRank != null && bRace.finishRank != null) return aRace.finishRank - bRace.finishRank;
+        if (aRace.finishRank != null) return -1;
+        if (bRace.finishRank != null) return 1;
+        return (a.player.profile?.name || "").localeCompare(b.player.profile?.name || "");
+      });
+    }
+
+    function updatePresence(connected) {
+      firebaseConnected = connected;
+      if (!presenceRef || !uid || (!joined && !isExistingPlayer())) return;
+      setConnectionStatus(connected ? "CONNECTED" : "OFFLINE", connected ? "online" : "offline");
+      if (!connected) {
+        ui.offlineBanner.classList.remove("hidden");
+        return;
+      }
+      ui.offlineBanner.classList.add("hidden");
+      onDisconnect(presenceRef).set({ state: "OFFLINE", lastSeen: serverTimestamp() }).then(() => {
+        return set(presenceRef, { state: "ONLINE", lastSeen: serverTimestamp() });
+      }).catch(() => {});
+    }
+
+    function startHeartbeat() {
+      if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+      heartbeatTimer = window.setInterval(() => {
+        if (firebaseConnected && presenceRef && joined) {
+          update(presenceRef, { state: "ONLINE", lastSeen: serverTimestamp() }).catch(() => {});
+        }
+      }, HEARTBEAT_MS);
+    }
+
+    function renderScreens() {
+      const status = roomData?.status || "LOBBY";
+      const hasProfile = isExistingPlayer() || joined;
+      const raceLocked = ["RACING", "FINISHED", "COMPLETE"].includes(status);
+      ui.registration.classList.toggle("hidden", hasProfile || raceLocked);
+      ui.waiting.classList.toggle("hidden", !(hasProfile && status === "LOBBY"));
+      ui.race.classList.toggle("hidden", !(hasProfile && raceLocked));
+      if (!hasProfile && raceLocked) {
+        ui.registration.classList.remove("hidden");
+        ui.registrationMessage.textContent = "This race has already started. Ask the Host for the next round.";
+        ui.registrationForm.classList.add("hidden");
+      } else {
+        ui.registrationForm.classList.remove("hidden");
+      }
+      if (status === "COMPLETE") {
+        ui.waiting.classList.add("hidden");
+      }
+      renderRoomState();
+    }
+
+    function renderRoomState() {
+      if (!roomData) return;
+      const status = roomData?.status || "LOBBY";
+      const total = Object.values(players).filter((player) => player.profile?.name).length;
+      ui.roomLabel.textContent = `ROOM ${roomCode}`;
+      ui.waitingCount.textContent = `${total} runner${total === 1 ? "" : "s"} joined. The Host needs at least 2 to start.`;
+      if (!joined && !isExistingPlayer()) return;
+      const player = playerRecord();
+      const race = raceRecord(player);
+      ui.playerAvatar.textContent = player.profile?.avatar || selectedAvatar;
+      ui.playerName.textContent = player.profile?.name || ui.name.value || "Runner";
+      const ranked = rankedPlayers();
+      const rank = Math.max(1, ranked.findIndex((entry) => entry.id === uid) + 1);
+      const position = Number(race.position) || 0;
+      const leaderPosition = Number(raceRecord(ranked[0]?.player).position) || 0;
+      ui.rank.textContent = `#${rank} / ${ranked.length}`;
+      ui.distance.textContent = `${Math.max(0, Math.round(leaderPosition - position))}m behind #1`;
+      ui.progress.style.width = `${Math.min(100, Math.max(0, (position / (Number(roomData.trackLength) || 1000)) * 100))}%`;
+      const disconnected = player.connection?.state !== "ONLINE" || !firebaseConnected;
+      ui.offlineBanner.classList.toggle("hidden", !disconnected);
+      const stateText = status === "LOBBY" ? "WAITING FOR START" : status === "COMPLETE" ? "EVENT COMPLETE" : race.raceState || "RUNNING";
+      ui.raceState.textContent = stateText;
+      ui.raceState.dataset.state = disconnected ? "offline" : String(race.raceState || "RUNNING").toLowerCase();
+      const remoteEnergy = Math.max(0, Math.min(20, Number(player.energy) || 0));
+      if (!energyRequestPending && localTapBuffer === 0) localEnergy = remoteEnergy;
+      const energyPercent = (localEnergy / 20) * 100;
+      ui.energyFill.style.width = `${energyPercent}%`;
+      ui.energyLabel.textContent = `${localEnergy} / 20 ENERGY`;
+      const canTap = status === "RACING" && firebaseConnected && !disconnected && !["STUNNED", "FINISHED", "DNF"].includes(race.raceState);
+      ui.tapZone.disabled = !canTap;
+      ui.tapHint.textContent = !firebaseConnected ? "Reconnect to keep running" : race.raceState === "STUNNED" ? "Stunned for a moment" : race.raceState === "SLOWED" ? "Slowed by mud!" : "Every tap pushes you forward";
+      const canItem = canTap && localEnergy >= 20;
+      ui.banana.disabled = !canItem;
+      ui.mud.disabled = !canItem;
+      renderFinishedState(status);
+      if (previousRaceState !== "STUNNED" && race.raceState === "STUNNED") showStunOverlay();
+      if (race.raceState !== "STUNNED") ui.stunOverlay.classList.add("hidden");
+      if (previousRaceState !== "SLOWED" && race.raceState === "SLOWED") showMudOverlay();
+      if (race.raceState !== "SLOWED") ui.mudOverlay.classList.add("hidden");
+      previousRaceState = race.raceState || "READY";
+    }
+
+    function renderFinishedState(status) {
+      const visible = ["FINISHED", "COMPLETE"].includes(status);
+      ui.finishedCard.classList.toggle("hidden", !visible);
+      if (!visible) return;
+      const winners = Object.entries(roomData?.winners || {});
+      const myWin = Boolean(roomData?.winners?.[uid]);
+      ui.finishedTitle.textContent = status === "COMPLETE" ? "Every runner has won" : myWin ? "🏆 You are a new winner" : "Round complete";
+      ui.winnerList.replaceChildren();
+      winners.sort((a, b) => (a[1].finishRank || 999) - (b[1].finishRank || 999)).forEach(([id, result]) => {
+        const entry = document.createElement("div");
+        entry.className = "winner-row";
+        const player = players[id] || {};
+        const avatar = document.createElement("span");
+        avatar.textContent = player.profile?.avatar || "🏆";
+        const name = document.createElement("strong");
+        name.textContent = player.profile?.name || result.name || "Runner";
+        const rank = document.createElement("small");
+        rank.textContent = `FINISH #${result.finishRank || "-"}`;
+        entry.append(avatar, name, rank);
+        ui.winnerList.append(entry);
+      });
+      if (!winners.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted-text";
+        empty.textContent = "No eligible new winners remained this round.";
+        ui.winnerList.append(empty);
+      }
+    }
+
+    function showStunOverlay() {
+      ui.stunOverlay.classList.remove("hidden");
+      if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
+      window.setTimeout(() => ui.stunOverlay.classList.add("hidden"), 1600);
+    }
+
+    function showMudOverlay() {
+      ui.mudOverlay.classList.remove("hidden");
+      window.setTimeout(() => ui.mudOverlay.classList.add("hidden"), 2100);
+    }
+
+    function spawnTapFeedback(x, y) {
+      const bubble = document.createElement("span");
+      bubble.className = "tap-feedback";
+      bubble.textContent = "+2";
+      bubble.style.left = `${x}px`;
+      bubble.style.top = `${y}px`;
+      document.body.append(bubble);
+      window.setTimeout(() => bubble.remove(), 700);
+    }
+
+    function spawnItemFeedback(text) {
+      const el = document.createElement("span");
+      el.className = "item-feedback";
+      el.textContent = text;
+      el.style.left = `${window.innerWidth / 2}px`;
+      el.style.top = `${window.innerHeight / 2}px`;
+      document.body.append(el);
+      window.setTimeout(() => el.remove(), 900);
+    }
+
+    function canSubmitAction() {
+      const race = raceRecord();
+      return roomData?.status === "RACING" && firebaseConnected && playerRecord().connection?.state === "ONLINE" && !["STUNNED", "FINISHED", "DNF"].includes(race.raceState);
+    }
+
+    function handleTap(event) {
+      event.preventDefault();
+      if (!canSubmitAction()) return;
+      localTapBuffer += 1;
+      localEnergy = Math.min(20, localEnergy + 1);
+      ui.energyFill.style.width = `${(localEnergy / 20) * 100}%`;
+      ui.energyLabel.textContent = `${localEnergy} / 20 ENERGY`;
+      if (navigator.vibrate) navigator.vibrate(30);
+      spawnTapFeedback(event.clientX || window.innerWidth / 2, event.clientY || window.innerHeight / 2);
+      renderRoomState();
+    }
+
+    async function flushTapBuffer() {
+      if (flushing || localTapBuffer <= 0 || !canSubmitAction()) return;
+      flushing = true;
+      const delta = Math.min(localTapBuffer, 50);
+      try {
+        const requestRef = push(requestsRef);
+        await set(requestRef, { type: "TAP", playerId: uid, delta, createdAt: serverTimestamp() });
+        localTapBuffer -= delta;
+      } catch (error) {
+        setConnectionStatus("SYNC RETRYING", "offline");
+      } finally {
+        flushing = false;
+      }
+    }
+
+    async function submitItem(type) {
+      if (!canSubmitAction() || localEnergy < 20 || energyRequestPending) return;
+      if (localTapBuffer > 0) await flushTapBuffer();
+      const previousEnergy = localEnergy;
+      energyRequestPending = true;
+      localEnergy = 0;
+      renderRoomState();
+
+      const safetyTimer = window.setTimeout(() => {
+        if (energyRequestPending) {
+          energyRequestPending = false;
+          renderRoomState();
+        }
+      }, 5000);
+
+      try {
+        const requestRef = push(requestsRef);
+        await set(requestRef, { type, playerId: uid, createdAt: serverTimestamp() });
+        window.clearTimeout(safetyTimer);
+        window.setTimeout(() => {
+          if (energyRequestPending) {
+            energyRequestPending = false;
+            if ((Number(playerRecord().energy) || 0) >= 20) {
+              localEnergy = previousEnergy;
+            }
+            renderRoomState();
+          }
+        }, 1600);
+      } catch (error) {
+        window.clearTimeout(safetyTimer);
+        localEnergy = previousEnergy;
+        energyRequestPending = false;
+        renderRoomState();
+      }
+    }
+
+    async function joinRoom(event) {
+      event.preventDefault();
+      const name = ui.name.value.trim();
+      if (!name || name.length > MAX_NAME_LENGTH) {
+        ui.registrationMessage.textContent = `Name must be 1-${MAX_NAME_LENGTH} characters.`;
+        return;
+      }
+      if (roomData?.status !== "LOBBY") {
+        ui.registrationMessage.textContent = "This round has already started.";
+        return;
+      }
+      const registeredPlayers = Object.values(players).filter((player) => player.profile?.name);
+      if (registeredPlayers.length >= MAX_PLAYERS && !players[uid]?.profile?.name) {
+        ui.registrationMessage.textContent = "This room is full.";
+        return;
+      }
+      const duplicate = Object.entries(players).some(([id, player]) => id !== uid && normalized(player.profile?.name || "") === normalized(name));
+      if (duplicate) {
+        ui.registrationMessage.textContent = "That name is already in the room.";
+        return;
+      }
+      ui.joinButton.disabled = true;
+      try {
+        await update(roomRef, {
+          [`players/${uid}/profile`]: { name, avatar: selectedAvatar },
+          [`players/${uid}/connection`]: { state: firebaseConnected ? "ONLINE" : "OFFLINE", lastSeen: serverTimestamp() }
+        });
+        joined = true;
+        ui.registrationMessage.textContent = "You are in the roster.";
+        startHeartbeat();
+        renderScreens();
+      } catch (error) {
+        ui.registrationMessage.textContent = error.message || "Could not join this room.";
+      } finally {
+        ui.joinButton.disabled = false;
+      }
+    }
+
+    function attachListeners() {
+      onValue(roomRef, (snapshot) => {
+        roomData = snapshot.val();
+        if (!roomData) {
+          showError("Room closed", "The Host room no longer exists.");
+          return;
+        }
+        renderScreens();
+      });
+      onValue(playersRef, (snapshot) => {
+        players = snapshot.val() || {};
+        if (isExistingPlayer()) {
+          const wasJoined = joined;
+          joined = true;
+          if (!wasJoined) updatePresence(firebaseConnected);
+          if (!heartbeatTimer) startHeartbeat();
+        }
+        renderScreens();
+      });
+      onValue(ref(db, ".info/connected"), (snapshot) => updatePresence(snapshot.val() === true));
+    }
+
+    async function boot() {
+      const params = new URLSearchParams(window.location.search);
+      roomCode = (params.get("room") || "").trim();
+      if (!/^\d{4}$/.test(roomCode)) {
+        showError("Room code missing", "Open this page from the Host QR code or use client.html?room=1234.");
+        return;
+      }
+      createAvatarChoices();
+      if (isPlaceholder) {
+        showError("Firebase is not configured", "Replace firebaseConfig in client.html, enable Anonymous Auth, create Realtime Database, and deploy firebase-database.rules.json.");
+        return;
+      }
+      try {
+        const app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getDatabase(app);
+        const credential = await signInAnonymously(auth);
+        uid = credential.user.uid;
+        roomRef = ref(db, roomPath());
+        playersRef = ref(db, roomPath("players"));
+        requestsRef = ref(db, roomPath("requests"));
+        presenceRef = ref(db, roomPath(`players/${uid}/connection`));
+        const roomSnapshot = await get(roomRef);
+        if (!roomSnapshot.exists()) {
+          showError("Room not found", `No room with code ${roomCode} is currently open.`);
+          return;
+        }
+        ui.setup.classList.add("hidden");
+        ui.app.classList.remove("hidden");
+        ui.name.focus();
+        attachListeners();
+      } catch (error) {
+        console.error(error);
+        showError("Could not connect", error.message || "Check the Firebase configuration and database rules.");
+      }
+    }
+
+    ui.registrationForm.addEventListener("submit", joinRoom);
+    ui.tapZone.addEventListener("pointerdown", handleTap, { passive: false });
+    ui.banana.addEventListener("click", () => { submitItem("BANANA"); spawnItemFeedback("🍌 Banana!"); });
+    ui.mud.addEventListener("click", () => { submitItem("MUD"); spawnItemFeedback("💩 Mud!"); });
+    window.setInterval(flushTapBuffer, TAP_FLUSH_MS);
+    window.addEventListener("DOMContentLoaded", boot);
+  </script>
+  <style>
+    :root { color-scheme: dark; --ink: #f5f2ff; --muted: #9ca8c9; --panel: rgba(19, 23, 51, .9); --line: rgba(145, 164, 225, .2); --yellow: #ffcf66; --cyan: #66e3ff; --pink: #ff6b9f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--ink); background: radial-gradient(circle at 50% -20%, #302553 0, #0c0e21 48%, #070812 100%); font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    button, input { font: inherit; }
+    button { border: 0; cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: .42; }
+    .hidden { display: none !important; }
+    .app { width: min(620px, 100%); min-height: 100vh; margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) 16px max(22px, env(safe-area-inset-bottom)); }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 2px 20px; }
+    .brand { color: var(--yellow); font: 800 11px ui-monospace, monospace; letter-spacing: .16em; text-transform: uppercase; }
+    .room-label { margin-top: 5px; color: var(--muted); font: 700 10px ui-monospace, monospace; }
+    .connection { padding: 8px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font: 800 10px ui-monospace, monospace; }
+    .connection[data-state="online"] { color: #a6f36f; border-color: rgba(166,243,111,.35); }
+    .connection[data-state="offline"] { color: #ff8b8b; border-color: rgba(255,139,139,.35); }
+    .panel { border: 1px solid var(--line); border-radius: 24px; background: var(--panel); box-shadow: 0 24px 80px rgba(0,0,0,.25); }
+    .registration { padding: 26px 22px; }
+    .kicker { color: var(--yellow); font: 800 11px ui-monospace, monospace; letter-spacing: .18em; text-transform: uppercase; }
+    h1, h2, p { margin: 0; }
+    h1 { margin-top: 8px; font-size: clamp(34px, 10vw, 58px); line-height: .95; letter-spacing: -.06em; }
+    h2 { font-size: 24px; letter-spacing: -.04em; }
+    .muted-text { color: var(--muted); line-height: 1.55; }
+    .registration .muted-text { margin-top: 13px; }
+    .field-label { display: block; margin: 25px 0 8px; color: var(--muted); font: 700 10px ui-monospace, monospace; letter-spacing: .12em; text-transform: uppercase; }
+    .name-input { width: 100%; padding: 15px 16px; border: 1px solid var(--line); border-radius: 14px; outline: 0; color: var(--ink); background: #0b0e20; }
+    .name-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(102,227,255,.12); }
+    .avatar-choices { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+    .avatar-choice { padding: 10px 0; border: 1px solid var(--line); border-radius: 13px; color: var(--ink); background: rgba(255,255,255,.04); font-size: 27px; transition: transform .16s ease, border-color .16s ease, background .16s ease; }
+    .avatar-choice.selected { border-color: var(--yellow); background: rgba(255,207,102,.14); transform: translateY(-2px); }
+    .primary { width: 100%; margin-top: 24px; padding: 16px; border-radius: 14px; color: #111328; background: var(--yellow); font-weight: 900; box-shadow: 0 14px 28px rgba(255,207,102,.17); }
+    .form-message { min-height: 20px; margin-top: 11px; color: var(--pink); font-size: 13px; }
+    .waiting { margin-top: 14px; padding: 20px; text-align: center; }
+    .waiting strong { display: block; margin-top: 7px; font-size: 22px; }
+    .waiting .muted-text { margin-top: 7px; }
+    .runner-card { padding: 16px; }
+    .runner-identity { display: flex; align-items: center; gap: 11px; }
+    .runner-avatar { display: grid; width: 52px; height: 52px; place-items: center; border: 1px solid rgba(255,207,102,.4); border-radius: 16px; background: rgba(255,207,102,.1); font-size: 32px; }
+    .runner-name { font-size: 18px; font-weight: 850; }
+    .race-state { margin-top: 4px; color: var(--cyan); font: 800 10px ui-monospace, monospace; letter-spacing: .12em; }
+    .race-state[data-state="offline"] { color: #ff8b8b; }
+    .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 16px; }
+    .stat { padding: 13px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.035); }
+    .stat-label { color: var(--muted); font: 700 9px ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; }
+    .stat-value { display: block; margin-top: 5px; color: var(--yellow); font: 900 20px ui-monospace, monospace; }
+    .progress-track { height: 9px; margin-top: 16px; overflow: hidden; border-radius: 99px; background: #080a17; }
+    .progress-fill { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--pink), var(--yellow), var(--cyan)); transition: width .18s ease; }
+    .offline-banner { margin-top: 12px; padding: 11px 13px; border: 1px solid rgba(255,139,139,.35); border-radius: 12px; color: #ffb2b2; background: rgba(164,72,104,.16); font-size: 13px; text-align: center; }
+    .tap-zone { position: relative; display: grid; place-items: center; width: 100%; min-height: 43vh; margin-top: 14px; overflow: hidden; border: 1px solid rgba(102,227,255,.36); border-radius: 28px; color: var(--ink); background: radial-gradient(circle at 50% 40%, rgba(102,227,255,.2), rgba(25,27,70,.9) 58%, rgba(9,11,28,.98)); box-shadow: inset 0 0 80px rgba(102,227,255,.08), 0 18px 50px rgba(0,0,0,.22); touch-action: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+    .tap-zone::before { position: absolute; inset: 14%; border: 1px dashed rgba(255,255,255,.16); border-radius: 50%; content: ""; }
+    .tap-zone:active { transform: scale(.985); border-color: var(--yellow); }
+    .tap-content { position: relative; z-index: 1; text-align: center; pointer-events: none; }
+    .tap-icon { display: block; font-size: clamp(54px, 16vw, 90px); filter: drop-shadow(0 0 22px rgba(255,207,102,.34)); }
+    .tap-text { display: block; margin-top: 8px; font-size: clamp(22px, 6vw, 34px); font-weight: 950; letter-spacing: -.05em; }
+    .tap-hint { display: block; margin-top: 8px; color: var(--muted); font: 700 10px ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
+    .items { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+    .energy { grid-column: 1/-1; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.035); }
+    .energy-header { display: flex; justify-content: space-between; color: var(--muted); font: 800 10px ui-monospace, monospace; }
+    .energy-label { color: var(--yellow); }
+    .energy-track { height: 10px; margin-top: 9px; overflow: hidden; border-radius: 99px; background: #080a17; }
+    .energy-fill { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--pink), var(--yellow)); transition: width .12s ease; }
+    .item-button { min-height: 68px; padding: 12px; border: 1px solid var(--line); border-radius: 15px; color: var(--ink); background: rgba(255,255,255,.06); font-size: 16px; font-weight: 850; }
+    .item-button:not(:disabled):active { transform: scale(.97); border-color: var(--yellow); }
+    .item-button small { display: block; margin-top: 4px; color: var(--muted); font: 700 9px ui-monospace, monospace; }
+    .finished-card { margin-top: 14px; padding: 20px; text-align: center; }
+    .finished-card h2 { margin-top: 6px; font-size: 31px; }
+    .winner-list { display: grid; gap: 8px; margin-top: 16px; }
+    .winner-row { display: grid; grid-template-columns: 33px 1fr auto; align-items: center; gap: 9px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; text-align: left; }
+    .winner-row span { font-size: 24px; }
+    .winner-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .winner-row small { color: var(--muted); font: 700 9px ui-monospace, monospace; }
+    .stun-overlay { position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(170, 24, 45, .48); z-index: 8; pointer-events: none; animation: flash .4s ease-out; }
+    .stun-message { padding: 24px; border: 1px solid rgba(255,255,255,.5); border-radius: 22px; background: rgba(40,8,24,.9); text-align: center; box-shadow: 0 0 70px rgba(255,45,73,.45); }
+    .stun-message strong { display: block; font-size: 27px; }
+    .stun-message small { display: block; margin-top: 5px; color: #ffb2b2; font: 800 10px ui-monospace, monospace; letter-spacing: .1em; }
+    .mud-overlay { position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(30, 100, 180, .4); z-index: 8; pointer-events: none; animation: flash .6s ease-out; }
+    .mud-message { padding: 24px; border: 1px solid rgba(255,255,255,.5); border-radius: 22px; background: rgba(8,40,80,.9); text-align: center; box-shadow: 0 0 70px rgba(66, 165, 245, .45); }
+    .mud-message strong { display: block; font-size: 27px; }
+    .mud-message small { display: block; margin-top: 5px; color: #90caf9; font: 800 10px ui-monospace, monospace; letter-spacing: .1em; }
+    .error-view { margin-top: 22vh; padding: 26px 22px; text-align: center; }
+    .error-view h1 { font-size: 36px; }
+    .error-view p { margin-top: 12px; color: var(--muted); line-height: 1.6; }
+    .tap-feedback { position: fixed; z-index: 9; color: var(--yellow); font: 900 22px ui-monospace, monospace; pointer-events: none; animation: float-up .7s ease-out forwards; text-shadow: 0 0 14px rgba(255,207,102,.55); }
+    .item-feedback { position: fixed; z-index: 10; left: 50%; top: 50%; color: #fff; font: 900 28px ui-monospace, monospace; pointer-events: none; animation: item-pop .9s ease-out forwards; text-shadow: 0 0 24px rgba(255,207,102,.7); transform: translate(-50%, -50%); }
+    @keyframes float-up { from { transform: translate(-50%, 0) scale(.8); opacity: 1; } to { transform: translate(-50%, -72px) scale(1.15); opacity: 0; } }
+    @keyframes item-pop { 0% { transform: translate(-50%, -50%) scale(.5); opacity: 0; } 15% { transform: translate(-50%, -50%) scale(1.2); opacity: 1; } 30% { transform: translate(-50%, -50%) scale(1); opacity: 1; } 100% { transform: translate(-50%, -50%) scale(.9); opacity: 0; } }
+    @keyframes flash { 0% { opacity: 0; } 20% { opacity: 1; } 100% { opacity: 0; } }
+    @media (min-width: 700px) { .app { padding-top: 32px; } .tap-zone { min-height: 390px; } }
+  </style>
+</head>
+<body>
+  <div id="setup-error" class="error-view panel hidden">
+    <div class="kicker">Setup required</div>
+    <h1 id="error-title">Firebase is not configured</h1>
+    <p id="error-text"></p>
+  </div>
+
+  <main id="app" class="app hidden">
+    <header class="topbar">
+      <div>
+        <div class="brand">Battle Royale Race</div>
+        <div id="room-label" class="room-label">ROOM ----</div>
+      </div>
+      <div id="connection-status" class="connection">CONNECTING</div>
+    </header>
+
+    <section id="registration-view" class="registration panel">
+      <div class="kicker">Enter the arena</div>
+      <h1>Pick a name.<br><span style="color:var(--yellow)">Pick a creature.</span></h1>
+      <p class="muted-text">Your runner only appears on the track after you join. The room locks when the Host starts the round.</p>
+      <form id="registration-form">
+        <label class="field-label" for="player-name">Display name</label>
+        <input id="player-name" class="name-input" type="text" maxlength="20" autocomplete="nickname" placeholder="e.g. Alex">
+        <div class="field-label">Avatar</div>
+        <div id="avatar-choices" class="avatar-choices"></div>
+        <button id="join-button" class="primary" type="submit">Join the race</button>
+        <p id="registration-message" class="form-message" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section id="waiting-view" class="waiting panel hidden">
+      <div class="kicker">Roster locked soon</div>
+      <strong>You're in the room.</strong>
+      <p id="waiting-count" class="muted-text">Waiting for the Host to start.</p>
+    </section>
+
+    <section id="race-view" class="hidden">
+      <article class="runner-card panel">
+        <div class="runner-identity">
+          <div id="player-avatar" class="runner-avatar">🐱</div>
+          <div>
+            <div id="player-name-label" class="runner-name">Runner</div>
+            <div id="race-state" class="race-state">WAITING FOR START</div>
+          </div>
+        </div>
+        <div class="stats">
+          <div class="stat"><span class="stat-label">Live rank</span><span id="rank-value" class="stat-value">#- / -</span></div>
+          <div class="stat"><span class="stat-label">Leader gap</span><span id="distance-value" class="stat-value">0m behind #1</span></div>
+        </div>
+        <div class="progress-track"><div id="distance-progress" class="progress-fill"></div></div>
+        <div id="offline-banner" class="offline-banner hidden">Connection paused. Reconnecting...</div>
+      </article>
+
+      <button id="tap-zone" class="tap-zone" type="button" disabled>
+        <span class="tap-content">
+          <span class="tap-icon">🔥</span>
+          <span class="tap-text">TAP TO BOOST</span>
+          <span id="tap-hint" class="tap-hint">Waiting for the Host</span>
+        </span>
+      </button>
+
+      <section class="items" aria-label="Race items">
+        <div class="energy">
+          <div class="energy-header"><span>ITEM ENERGY</span><span id="energy-label" class="energy-label">0 / 20 ENERGY</span></div>
+          <div class="energy-track"><div id="energy-fill" class="energy-fill"></div></div>
+        </div>
+        <button id="banana-button" class="item-button" type="button" disabled>🍌 Trap Leader<small>Stun #1 / 1.5s</small></button>
+        <button id="mud-button" class="item-button" type="button" disabled>💩 Mud Splash<small>Slow up to 3 / 2s</small></button>
+      </section>
+
+      <article id="finished-card" class="finished-card panel hidden">
+        <div class="kicker">Round result</div>
+        <h2 id="finished-title">Round complete</h2>
+        <div id="winner-list" class="winner-list"></div>
+      </article>
+    </section>
+  </main>
+
+  <div id="stun-overlay" class="stun-overlay hidden">
+    <div class="stun-message"><strong>⚠️ Banana hit!</strong><small>STUNNED FOR 1.5 SECONDS</small></div>
+  </div>
+  <div id="mud-overlay" class="mud-overlay hidden">
+    <div class="mud-message"><strong>💩 Mud splash!</strong><small>SLOWED FOR 2 SECONDS</small></div>
+  </div>
+</body>
+</html>

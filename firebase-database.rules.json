@@ -1,0 +1,78 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      "$roomId": {
+        ".read": "auth != null",
+        ".write": "auth != null && ((!data.exists() && newData.child('hostUid').val() == auth.uid) || (data.exists() && data.child('hostUid').val() == auth.uid))",
+        "status": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.isString() && (newData.val() == 'LOBBY' || newData.val() == 'RACING' || newData.val() == 'FINISHED' || newData.val() == 'COMPLETE')"
+        },
+        "round": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.isNumber() && newData.val() >= 1"
+        },
+        "trackLength": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.isNumber() && newData.val() > 0"
+        },
+        "winnerCount": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100"
+        },
+        "startedAt": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.val() == null || newData.isNumber()"
+        },
+        "deadlineAt": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          ".validate": "newData.val() == null || newData.isNumber()"
+        },
+        "winners": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid"
+        },
+        "finishOrder": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid"
+        },
+        "wonPlayerIds": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid"
+        },
+        "effects": {
+          ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+          "$effect": {
+            ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+            ".validate": "newData.isNumber()"
+          }
+        },
+        "players": {
+          "$uid": {
+            "profile": {
+              ".write": "auth != null && (root.child('rooms').child($roomId).child('hostUid').val() == auth.uid || (auth.uid == $uid && root.child('rooms').child($roomId).child('status').val() == 'LOBBY'))",
+              ".validate": "newData.hasChildren(['name', 'avatar']) && newData.child('name').isString() && newData.child('name').val().length > 0 && newData.child('name').val().length <= 20 && newData.child('avatar').isString()"
+            },
+            "connection": {
+              ".write": "auth != null && (auth.uid == $uid || root.child('rooms').child($roomId).child('hostUid').val() == auth.uid)",
+              ".validate": "newData.hasChildren(['state', 'lastSeen']) && newData.child('state').isString() && (newData.child('state').val() == 'ONLINE' || newData.child('state').val() == 'OFFLINE')"
+            },
+            "race": {
+              ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+              ".validate": "newData.hasChildren(['position', 'raceState']) && newData.child('position').isNumber() && newData.child('position').val() >= 0 && newData.child('raceState').isString()"
+            },
+            "energy": {
+              ".write": "auth != null && root.child('rooms').child($roomId).child('hostUid').val() == auth.uid",
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 20"
+            }
+          }
+        },
+        "requests": {
+          "$requestId": {
+            ".write": "auth != null && (root.child('rooms').child($roomId).child('hostUid').val() == auth.uid || (!data.exists() && root.child('rooms').child($roomId).child('status').val() == 'RACING' && newData.child('playerId').val() == auth.uid))",
+            ".validate": "newData.hasChildren(['type', 'playerId']) && newData.child('playerId').isString() && (newData.child('type').val() == 'TAP' || newData.child('type').val() == 'BANANA' || newData.child('type').val() == 'MUD')"
+          }
+        }
+      }
+    }
+  }
+}
